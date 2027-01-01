@@ -1,0 +1,23 @@
+{
+  "name": "agenment",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Agenment 虚拟公司操作系统",
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "db:migrate": "pnpm --filter @agenment/api run db:migrate",
+    "db:seed": "pnpm --filter @agenment/api run db:seed",
+    "dev:api": "pnpm --filter @agenment/api run dev",
+    "dev:web": "pnpm --filter @agenment/web run dev",
+    "build": "pnpm -r run build",
+    "test": "pnpm --filter @agenment/api run test",
+    "smoke": "bash scripts/smoke.sh",
+    "bench:adapters": "pnpm --filter @agenment/api run bench:adapters"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "tsx": "^4.19.3"
+  }
+}

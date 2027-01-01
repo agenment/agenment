@@ -1,0 +1,71 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: agenment-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agenment}
+      POSTGRES_USER: ${POSTGRES_USER:-agenment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agenment_dev_pass}
+    ports:
+      - "${POSTGRES_PORT:-5439}:5432"
+    volumes:
+      - agenment_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agenment} -d ${POSTGRES_DB:-agenment}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: agenment-api
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: 3100
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agenment}:${POSTGRES_PASSWORD:-agenment_dev_pass}@postgres:5432/${POSTGRES_DB:-agenment}
+      MASTER_SECRET_KEY: ${MASTER_SECRET_KEY:-agenment-local-dev-only-change-in-prod}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
+      TELEMETRY_ENABLED: "false"
+      EGRESS_STRICT_MODE: ${EGRESS_STRICT_MODE:-false}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      MAGPIE_GATEWAY_URL: ${MAGPIE_GATEWAY_URL:-}
+      MAGPIE_MCP_URL: ${MAGPIE_MCP_URL:-}
+      MAGPIE_SKILLS_DIR: ${MAGPIE_SKILLS_DIR:-}
+      MAGPIE_MCP_HUB_FILE: ${MAGPIE_MCP_HUB_FILE:-}
+      OPENMAUSBOT_URL: ${OPENMAUSBOT_URL:-}
+      OPENMAUSBOT_TOKEN: ${OPENMAUSBOT_TOKEN:-}
+      OPENMAUSBOT_TOKEN_FILE: ${OPENMAUSBOT_TOKEN_FILE:-}
+      OPENMA_URL: ${OPENMA_URL:-}
+      FEISHU_WEBHOOK_URL: ${FEISHU_WEBHOOK_URL:-}
+      FEISHU_VERIFY_TOKEN: ${FEISHU_VERIFY_TOKEN:-}
+      PVE_URL: ${PVE_URL:-}
+      PVE_TOKEN: ${PVE_TOKEN:-}
+      PVE_NODE: ${PVE_NODE:-}
+    ports:
+      - "${API_PORT:-3100}:3100"
+    volumes:
+      - agenment_backups:/app/backups
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    container_name: agenment-web
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "${WEB_PORT:-5179}:80"
+
+volumes:
+  agenment_pgdata:
+  agenment_backups:

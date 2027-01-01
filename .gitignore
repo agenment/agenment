@@ -1,0 +1,32 @@
+# Hidden directories (keep .github for workflows and community files)
+.*/
+!.github/
+
+# Dependencies and build outputs
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Environment, local overrides, and private keys
+.env
+.env.*
+docker-compose.override.yml
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Runtime backups and logs
+backups/
+tmp/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
