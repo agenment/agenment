@@ -1,0 +1,243 @@
+name: Container Images
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push multi-arch images to GHCR
+        type: boolean
+        default: true
+
+concurrency:
+  group: container-images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  verify:
+    name: Build Multi-Arch & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build multi-arch API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.api
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-api
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-api' || '' }}
+
+      - name: Build multi-arch Web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.web
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-web
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-web' || '' }}
+
+      - name: Load API image for container smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.api
+          platforms: linux/amd64
+          load: true
+          tags: agenment-api:ci
+          cache-from: type=gha,scope=agenment-api
+
+      - name: Load Web image for container smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.web
+          platforms: linux/amd64
+          load: true
+          tags: agenment-web:ci
+          cache-from: type=gha,scope=agenment-web
+
+      - name: Run container stack smoke test
+        run: |
+          set -euo pipefail
+          docker network create agenment-ci-net
+
+          docker run -d --name agenment-ci-postgres \
+            --network agenment-ci-net \
+            --network-alias postgres \
+            -e POSTGRES_DB=agenment \
+            -e POSTGRES_USER=agenment \
+            -e POSTGRES_PASSWORD=agenment_ci_pass \
+            postgres:16-alpine
+
+          for i in $(seq 1 40); do
+            if docker exec -e PGPASSWORD=agenment_ci_pass agenment-ci-postgres \
+              psql -h 127.0.0.1 -U agenment -d agenment -c 'SELECT 1' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec -e PGPASSWORD=agenment_ci_pass agenment-ci-postgres \
+            psql -h 127.0.0.1 -U agenment -d agenment -c 'SELECT 1' >/dev/null
+
+          docker run -d --name agenment-ci-api \
+            --network agenment-ci-net \
+            --network-alias api \
+            -p 127.0.0.1:3100:3100 \
+            -e PORT=3100 \
+            -e HOST=0.0.0.0 \
+            -e DATABASE_URL=postgresql://agenment:agenment_ci_pass@postgres:5432/agenment \
+            -e MASTER_SECRET_KEY=ci-ephemeral-test-secret-key \
+            -e CORS_ORIGINS=http://127.0.0.1:5179,http://localhost:5179 \
+            -e TELEMETRY_ENABLED=false \
+            agenment-api:ci
+
+          docker run -d --name agenment-ci-web \
+            --network agenment-ci-net \
+            -p 127.0.0.1:5179:80 \
+            agenment-web:ci
+
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:3100/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:5179/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -sf http://127.0.0.1:3100/healthz | grep -q '"telemetryEnabled":false'
+          curl -sf http://127.0.0.1:5179/ | grep -q '<div id="root">'
+
+          COMPANY_ID=$(curl -sf http://127.0.0.1:5179/api/companies | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); const c = d.companies.find((x) => x.slug === 'demo-hq'); if (!c) process.exit(1); console.log(c.id);")
+          EMP_COUNT=$(curl -sf -H "x-company-id: ${COMPANY_ID}" http://127.0.0.1:5179/api/employees | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.employees.length);")
+          echo "Verified containerized stack: company=${COMPANY_ID}, employees=${EMP_COUNT}"
+          test "${EMP_COUNT}" -ge 19
+
+          # Verify image hygiene: no bundled backup snapshots or native addons in API runtime
+          docker exec agenment-ci-api sh -c 'test ! -d /app/apps/api/backups && test -z "$(find /app -name "*.node" -print -quit)"'
+
+      - name: Print container logs on failure
+        if: failure()
+        run: |
+          docker logs agenment-ci-api || true
+          docker logs agenment-ci-web || true
+
+      - name: Clean up smoke test containers
+        if: always()
+        run: |
+          docker rm -f agenment-ci-web agenment-ci-api agenment-ci-postgres >/dev/null 2>&1 || true
+          docker network rm agenment-ci-net >/dev/null 2>&1 || true
+
+  publish:
+    name: Publish ${{ matrix.image }}
+    needs: verify
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: agenment-api
+            dockerfile: docker/Dockerfile.api
+            title: Agenment API
+            description: Control-plane API server for the Agenment virtual company operating system
+          - image: agenment-web
+            dockerfile: docker/Dockerfile.web
+            title: Agenment Web
+            description: 3D virtual company building and control-plane frontend for Agenment
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve lowercase repository owner
+        id: repo
+        env:
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+        run: |
+          echo "owner=$(printf '%s' "${REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.repo.outputs.owner }}/${{ matrix.image }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.title }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build and push multi-arch image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Write publish summary
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ steps.repo.outputs.owner }}/${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### ${IMAGE_NAME}"
+            echo ""
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- Digest: \`${IMAGE_DIGEST}\`"
+            echo "- Tags:"
+            while IFS= read -r tag; do
+              [ -n "$tag" ] && echo "  - \`${tag}\`"
+            done <<< "${IMAGE_TAGS}"
+          } >> "$GITHUB_STEP_SUMMARY"
