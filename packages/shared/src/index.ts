@@ -1,4 +1,5 @@
 export * from './building.js';
+export * from './labels.js';
 
 export type RoleType = 'boss' | 'manager' | 'worker' | 'reviewer';
 
@@ -50,7 +51,8 @@ export type EvidenceType = 'test_output' | 'file' | 'link' | 'data_source';
 export interface DispatchTaskInput {
   idempotencyKey: string;
   companyId: string;
-  workOrderId: string;
+  workOrderId?: string | null;
+  workflowRunId?: string | null;
   workOrderCode: string;
   employeeId: string;
   employeeCode: string;
@@ -144,6 +146,7 @@ export interface RuntimeTaskHandleRecord {
   idempotencyKey: string;
   companyId: string;
   workOrderId?: string | null;
+  workflowRunId?: string | null;
   employeeId?: string | null;
   adapter: RuntimeAdapterName;
   taskRef: string;

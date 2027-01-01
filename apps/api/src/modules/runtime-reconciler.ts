@@ -6,6 +6,7 @@ import { pool } from '../db/pool.js';
 import { requireRoles, resolveContext } from '../lib/auth.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import { expireStaleApprovals } from './approvals.js';
 
 export class PgRuntimeTaskStore implements RuntimeTaskStore {
   async getByIdempotencyKey(key: string): Promise<RuntimeTaskHandleRecord | null> {
@@ -26,17 +27,18 @@ export class PgRuntimeTaskStore implements RuntimeTaskStore {
   async upsert(record: RuntimeTaskHandleRecord): Promise<void> {
     await pool.query(
       `INSERT INTO runtime_task_handles (
-         idempotency_key, company_id, work_order_id, employee_id, adapter, task_ref,
+         idempotency_key, company_id, work_order_id, workflow_run_id, employee_id, adapter, task_ref,
          bot_id, thread_id, request_message_id, model_requested, state,
          output_text, prompt_tokens, completion_tokens, cached_tokens, cost_usd,
          latency_ms, error_message, started_at, completed_at, updated_at
        ) VALUES (
-         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
-         COALESCE(to_timestamp($19 / 1000.0), NOW()),
-         CASE WHEN $11 IN ('completed','failed','cancelled') THEN NOW() ELSE NULL END,
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
+         COALESCE(to_timestamp($20 / 1000.0), NOW()),
+         CASE WHEN $12 IN ('completed','failed','cancelled') THEN NOW() ELSE NULL END,
          NOW()
        )
        ON CONFLICT (idempotency_key) DO UPDATE SET
+         workflow_run_id = COALESCE(EXCLUDED.workflow_run_id, runtime_task_handles.workflow_run_id),
          task_ref = EXCLUDED.task_ref,
          bot_id = COALESCE(EXCLUDED.bot_id, runtime_task_handles.bot_id),
          thread_id = COALESCE(EXCLUDED.thread_id, runtime_task_handles.thread_id),
@@ -56,6 +58,7 @@ export class PgRuntimeTaskStore implements RuntimeTaskStore {
         record.idempotencyKey,
         record.companyId,
         record.workOrderId ?? null,
+        record.workflowRunId ?? null,
         record.employeeId ?? null,
         record.adapter,
         record.taskRef,
@@ -82,6 +85,7 @@ function mapRowToRecord(r: Record<string, unknown>): RuntimeTaskHandleRecord {
     idempotencyKey: String(r.idempotency_key),
     companyId: String(r.company_id),
     workOrderId: (r.work_order_id as string) ?? null,
+    workflowRunId: (r.workflow_run_id as string) ?? null,
     employeeId: (r.employee_id as string) ?? null,
     adapter: r.adapter as 'openmausbot' | 'openma',
     taskRef: String(r.task_ref),
@@ -121,25 +125,42 @@ export async function probeLiveEmployeeHeartbeats(
 
   try {
     const omb = runtimeRegistry.getOpenMausBot();
-    if (omb.getMode() !== 'remote') return { checked: 0, refreshed: 0, liveBots: 0 };
-
-    const liveBotIds = await omb.listLiveBotIds().catch(() => new Set<string>());
+    const openma = runtimeRegistry.get('openma');
+    const [liveBotIds, openmaHealth] = await Promise.all([
+      omb.getMode() === 'remote' ? omb.listLiveBotIds().catch(() => new Set<string>()) : Promise.resolve(new Set<string>()),
+      openma.healthCheck().catch(() => ({ healthy: false }))
+    ]);
     liveBots = liveBotIds.size;
-    if (liveBots === 0) return { checked: 0, refreshed: 0, liveBots: 0 };
 
     const empsRes = await pool.query(
       `SELECT e.id, e.company_id, e.code, e.is_human, e.omb_bot_id,
-              c.stale_threshold_sec,
-              (SELECT MAX(l.created_at) FROM event_ledger l WHERE l.company_id = e.company_id AND l.actor_id = e.id) AS last_event_at
+              c.runtime_adapter, c.stale_threshold_sec,
+              (SELECT l.created_at FROM event_ledger l WHERE l.company_id = e.company_id AND l.actor_id = e.id ORDER BY l.seq DESC LIMIT 1) AS last_event_at,
+              (SELECT l.payload_json->>'status' FROM event_ledger l WHERE l.company_id = e.company_id AND l.actor_id = e.id ORDER BY l.seq DESC LIMIT 1) AS last_status
        FROM employees e
        JOIN companies c ON c.id = e.company_id
-       WHERE e.active = TRUE AND c.runtime_adapter = 'openmausbot'`
+       WHERE e.active = TRUE`
     );
 
     const nowMs = Date.now();
     for (const row of empsRes.rows) {
       checked += 1;
-      const isOnline = Boolean(row.is_human) || (Boolean(row.omb_bot_id) && liveBotIds.has(String(row.omb_bot_id)));
+      // Preserve intentional stale demo records so real stale-detection behavior remains verifiable
+      if (row.last_status === 'stale_demo') continue;
+
+      const adapter = String(row.runtime_adapter || 'openmausbot');
+      let isOnline = false;
+      let probeSource = 'runtime_liveness_probe';
+      if (row.is_human) {
+        isOnline = true;
+        probeSource = 'director_session_active';
+      } else if (adapter === 'openmausbot') {
+        isOnline = omb.getMode() === 'remote' && Boolean(row.omb_bot_id) && liveBotIds.has(String(row.omb_bot_id));
+        probeSource = 'openmausbot_liveness_probe';
+      } else if (adapter === 'openma') {
+        isOnline = Boolean(openmaHealth.healthy);
+        probeSource = 'openma_liveness_probe';
+      }
       if (!isOnline) continue;
 
       const thresholdSec = Number(row.stale_threshold_sec || 1800);
@@ -154,7 +175,8 @@ export async function probeLiveEmployeeHeartbeats(
         entityType: 'employee',
         entityId: String(row.id),
         payload: {
-          source: row.is_human ? 'director_session_active' : 'openmausbot_liveness_probe',
+          source: probeSource,
+          adapter,
           botId: row.omb_bot_id ?? null,
           verifiedOnline: true
         }
@@ -459,6 +481,7 @@ export async function registerRuntimeOpsRoutes(
 
     const heartbeatTimer = setInterval(() => {
       probeLiveEmployeeHeartbeats(runtimeRegistry, false).catch(() => undefined);
+      expireStaleApprovals().catch(() => undefined);
     }, 5 * 60 * 1000);
     heartbeatTimer.unref?.();
 

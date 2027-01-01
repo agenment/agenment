@@ -6,13 +6,15 @@ import type { RuntimeAdapterName, WorkstationProviderName } from '@agenment/shar
 import { isRemoteOmbTaskRef, type RuntimeAdapterRegistry } from '@agenment/runtime-adapters';
 import type { WorkstationProviderRegistry } from '@agenment/workstation-providers';
 import { pool, withTx } from '../db/pool.js';
-import { requireRoles, resolveContext } from '../lib/auth.js';
+import { requireRoles, requireSuperAdmin, resolveContext } from '../lib/auth.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { auditedFetch } from '../lib/egress.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import { assertUuidParam } from '../lib/tenant.js';
 
 const BACKUP_TABLES_ORDER = [
   'companies',
+  'company_code_counters',
   'departments',
   'employees',
   'projects',
@@ -47,13 +49,71 @@ const BACKUP_TABLES_ORDER = [
   'event_ledger'
 ] as const;
 
+type BackupTable = (typeof BACKUP_TABLES_ORDER)[number];
+
 const BACKUP_DIR = path.resolve(process.cwd(), 'backups');
+
+async function selectCompanyRows(table: BackupTable, companyId: string): Promise<unknown[]> {
+  switch (table) {
+    case 'companies':
+      return (await pool.query(`SELECT * FROM companies WHERE id = $1`, [companyId])).rows;
+    case 'employee_templates':
+      return (await pool.query(`SELECT * FROM employee_templates WHERE source_company_id = $1`, [companyId])).rows;
+    case 'workflow_versions':
+      return (await pool.query(
+        `SELECT v.* FROM workflow_versions v JOIN workflows w ON w.id = v.workflow_id WHERE w.company_id = $1`,
+        [companyId]
+      )).rows;
+    case 'workflow_node_runs':
+      return (await pool.query(
+        `SELECT nr.* FROM workflow_node_runs nr JOIN workflow_runs r ON r.id = nr.workflow_run_id WHERE r.company_id = $1`,
+        [companyId]
+      )).rows;
+    case 'secret_grants':
+      return (await pool.query(
+        `SELECT g.* FROM secret_grants g JOIN secrets s ON s.id = g.secret_id WHERE s.company_id = $1`,
+        [companyId]
+      )).rows;
+    default:
+      return (await pool.query(`SELECT * FROM ${table} WHERE company_id = $1`, [companyId])).rows;
+  }
+}
+
+async function deleteCompanyRows(client: import('pg').PoolClient, table: BackupTable, companyId: string): Promise<void> {
+  switch (table) {
+    case 'companies':
+      await client.query(`DELETE FROM companies WHERE id = $1`, [companyId]);
+      return;
+    case 'employee_templates':
+      await client.query(`DELETE FROM employee_templates WHERE source_company_id = $1`, [companyId]);
+      return;
+    case 'workflow_versions':
+      await client.query(
+        `DELETE FROM workflow_versions WHERE workflow_id IN (SELECT id FROM workflows WHERE company_id = $1)`,
+        [companyId]
+      );
+      return;
+    case 'workflow_node_runs':
+      await client.query(
+        `DELETE FROM workflow_node_runs WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE company_id = $1)`,
+        [companyId]
+      );
+      return;
+    case 'secret_grants':
+      await client.query(
+        `DELETE FROM secret_grants WHERE secret_id IN (SELECT id FROM secrets WHERE company_id = $1)`,
+        [companyId]
+      );
+      return;
+    default:
+      await client.query(`DELETE FROM ${table} WHERE company_id = $1`, [companyId]);
+  }
+}
 
 export async function registerOpsRoutes(
   app: FastifyInstance,
   deps: { runtimeRegistry: RuntimeAdapterRegistry; workstationRegistry: WorkstationProviderRegistry }
 ): Promise<void> {
-  // Runtime Adapter Health
   app.get('/api/runtime/health', async () => {
     const adapters = await deps.runtimeRegistry.healthAll();
     return {
@@ -62,7 +122,6 @@ export async function registerOpsRoutes(
     };
   });
 
-  // Workstations & Compute Allocations (PVE / Docker)
   app.get('/api/workstations', async (req) => {
     const actor = await resolveContext(req);
     const [instances, allocations] = await Promise.all([
@@ -91,10 +150,10 @@ export async function registerOpsRoutes(
   app.post('/api/workstations/isolate/:employeeId', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
-    const { employeeId } = req.params as { employeeId: string };
+    const employeeId = assertUuidParam((req.params as { employeeId: string }).employeeId, '员工 ID');
     const [cRes, eRes] = await Promise.all([
       pool.query(`SELECT * FROM companies WHERE id = $1`, [actor.companyId]),
-      pool.query(`SELECT * FROM employees WHERE id = $1 AND company_id = $2`, [employeeId, actor.companyId])
+      pool.query(`SELECT * FROM employees WHERE id = $1 AND company_id = $2 AND active = TRUE`, [employeeId, actor.companyId])
     ]);
     if (!eRes.rowCount) return reply.code(404).send({ error: 'employee_not_found' });
     const company = cRes.rows[0];
@@ -121,12 +180,11 @@ export async function registerOpsRoutes(
     return reply.code(201).send({ instance: saved.rows[0] });
   });
 
-  // Egress Audit & Intranet Kill Switch
   app.get('/api/egress/logs', async (req) => {
     const actor = await resolveContext(req);
     const [companyRes, logs] = await Promise.all([
       pool.query(`SELECT telemetry_enabled, egress_strict_mode, blocked_egress_hosts FROM companies WHERE id = $1`, [actor.companyId]),
-      pool.query(`SELECT * FROM egress_audit_logs WHERE company_id = $1 OR company_id IS NULL ORDER BY created_at DESC LIMIT 60`, [actor.companyId])
+      pool.query(`SELECT * FROM egress_audit_logs WHERE company_id = $1 ORDER BY created_at DESC LIMIT 60`, [actor.companyId])
     ]);
     return { policy: companyRes.rows[0], logs: logs.rows };
   });
@@ -144,40 +202,66 @@ export async function registerOpsRoutes(
     return result;
   });
 
-  // Full-Machine Backup Export (all companies, employees, memories, handbooks, workflows, ledger, secrets!)
-  app.get('/api/backup/list', async () => {
-    const res = await pool.query(`SELECT * FROM backup_snapshots ORDER BY created_at DESC LIMIT 20`);
-    return { snapshots: res.rows };
+  // Scoped Backup List: company boss sees ONLY their company's snapshots; HQ super-admin also sees full-DB snapshots!
+  app.get('/api/backup/list', async (req) => {
+    const actor = await resolveContext(req);
+    const res = actor.isSuperAdmin
+      ? await pool.query(
+          `SELECT * FROM backup_snapshots
+           WHERE company_id = $1 OR scope = 'full'
+           ORDER BY created_at DESC LIMIT 20`,
+          [actor.companyId]
+        )
+      : await pool.query(
+          `SELECT * FROM backup_snapshots
+           WHERE company_id = $1 AND scope = 'company'
+           ORDER BY created_at DESC LIMIT 20`,
+          [actor.companyId]
+        );
+    return { snapshots: res.rows, canManageFullBackup: actor.isSuperAdmin };
   });
 
+  // Export Backup: defaults to current-company scoped backup; full-DB export requires HQ super-admin!
   app.post('/api/backup/export', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const body = z.object({
+      scope: z.enum(['company', 'full']).optional().default('company')
+    }).parse(req.body ?? {});
+
+    if (body.scope === 'full' && !requireSuperAdmin(actor, reply)) return;
+
     await fs.mkdir(BACKUP_DIR, { recursive: true });
 
     const tables: Record<string, unknown[]> = {};
     const rowCounts: Record<string, number> = {};
     for (const table of BACKUP_TABLES_ORDER) {
-      const res = await pool.query(`SELECT * FROM ${table}`);
-      tables[table] = res.rows;
-      rowCounts[table] = res.rowCount ?? 0;
+      const rows =
+        body.scope === 'full'
+          ? (await pool.query(`SELECT * FROM ${table}`)).rows
+          : await selectCompanyRows(table, actor.companyId);
+      tables[table] = rows;
+      rowCounts[table] = rows.length;
     }
 
     const payloadObj = {
-      schemaVersion: '1.0',
+      schemaVersion: '2.0',
+      scope: body.scope,
+      companyId: body.scope === 'company' ? actor.companyId : null,
       exportedAt: new Date().toISOString(),
       tables
     };
     const jsonStr = JSON.stringify(payloadObj);
     const checksum = sha256Hex(jsonStr);
-    const filename = `agenment-backup-${Date.now()}.json`;
+    const prefix = body.scope === 'full' ? 'agenment-full-backup' : `agenment-co-${actor.companySlug}`;
+    const filename = `${prefix}-${Date.now()}.json`;
     const filePath = path.join(BACKUP_DIR, filename);
     await fs.writeFile(filePath, jsonStr, 'utf8');
 
     const snap = await pool.query(
-      `INSERT INTO backup_snapshots (company_id, snapshot_path, checksum_sha256, size_bytes, tables_count, row_counts, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7) RETURNING *`,
-      [actor.companyId, filePath, checksum, Buffer.byteLength(jsonStr, 'utf8'), BACKUP_TABLES_ORDER.length, JSON.stringify(rowCounts), actor.code]
+      `INSERT INTO backup_snapshots (company_id, scope, snapshot_path, checksum_sha256, size_bytes, tables_count, row_counts, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8) RETURNING *`,
+      [actor.companyId, body.scope, filePath, checksum, Buffer.byteLength(jsonStr, 'utf8'), BACKUP_TABLES_ORDER.length, JSON.stringify(rowCounts), actor.code]
     );
     await appendLedgerEvent({
       companyId: actor.companyId,
@@ -185,22 +269,45 @@ export async function registerOpsRoutes(
       actorId: actor.employeeId || null,
       entityType: 'backup_snapshot',
       entityId: snap.rows[0].id,
-      payload: { filename, checksum, tablesCount: BACKUP_TABLES_ORDER.length, rowCounts }
+      payload: { scope: body.scope, filename, checksum, tablesCount: BACKUP_TABLES_ORDER.length, rowCounts }
     });
     return reply.code(201).send({ snapshot: snap.rows[0], rowCounts });
   });
 
-  // One-click Full-Machine Restore (verifies SHA-256 and restores all tables atomically!)
+  // Scoped Restore: verifies SHA-256, path confinement, and tenant boundary!
   app.post('/api/backup/restore', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss'], reply)) return;
     const body = z.object({
-      snapshotPath: z.string().min(4),
+      snapshotId: z.string().uuid().optional(),
+      snapshotPath: z.string().min(4).optional(),
       expectedChecksum: z.string().optional()
     }).parse(req.body);
 
+    let targetPath = body.snapshotPath;
+    let expectedChecksum = body.expectedChecksum;
+    if (body.snapshotId) {
+      const sRes = await pool.query(`SELECT * FROM backup_snapshots WHERE id = $1`, [body.snapshotId]);
+      if (!sRes.rowCount) {
+        return reply.code(404).send({ error: 'snapshot_not_found', message: '未找到指定备份快照' });
+      }
+      const row = sRes.rows[0];
+      if (row.scope === 'full' && !actor.isSuperAdmin) {
+        return reply.code(403).send({ error: 'superadmin_required', message: '整库级快照仅总部超级管理员可恢复' });
+      }
+      if (row.scope === 'company' && row.company_id !== actor.companyId) {
+        return reply.code(403).send({ error: 'cross_company_forbidden', message: '无权恢复其他公司的备份快照' });
+      }
+      targetPath = row.snapshot_path;
+      expectedChecksum = expectedChecksum || row.checksum_sha256;
+    }
+
+    if (!targetPath) {
+      return reply.code(400).send({ error: 'snapshot_required', message: '请指定要恢复的快照 ID 或路径' });
+    }
+
     const backupRoot = path.resolve(BACKUP_DIR);
-    const resolvedPath = path.resolve(body.snapshotPath);
+    const resolvedPath = path.resolve(targetPath);
     if (!resolvedPath.startsWith(`${backupRoot}${path.sep}`) || !resolvedPath.endsWith('.json')) {
       return reply.code(400).send({
         error: 'invalid_snapshot_path',
@@ -210,20 +317,40 @@ export async function registerOpsRoutes(
 
     const raw = await fs.readFile(resolvedPath, 'utf8');
     const actualChecksum = sha256Hex(raw);
-    if (body.expectedChecksum && body.expectedChecksum !== actualChecksum) {
+    if (expectedChecksum && expectedChecksum !== actualChecksum) {
       return reply.code(400).send({ error: 'checksum_mismatch', message: '备份快照 SHA-256 校验失败，拒绝恢复' });
     }
-    const snapshot = JSON.parse(raw) as { schemaVersion: string; tables: Record<string, Array<Record<string, unknown>>> };
+
+    const snapshot = JSON.parse(raw) as {
+      schemaVersion: string;
+      scope?: 'company' | 'full';
+      companyId?: string | null;
+      tables: Record<string, Array<Record<string, unknown>>>;
+    };
+    const scope = snapshot.scope || 'full';
+
+    if (scope === 'full') {
+      if (!requireSuperAdmin(actor, reply)) return;
+    } else {
+      if (!snapshot.companyId || snapshot.companyId !== actor.companyId) {
+        return reply.code(403).send({
+          error: 'cross_company_snapshot',
+          message: '该备份快照属于其他虚拟公司，已拦截跨公司恢复'
+        });
+      }
+    }
 
     const restoredCounts: Record<string, number> = {};
     await withTx(async (client) => {
-      // Allow controlled restore of append-only ledger inside transaction only
       await client.query(`SET LOCAL agenment.allow_restore = 'on'`);
-      // Clear tables in reverse topological order
       for (const table of [...BACKUP_TABLES_ORDER].reverse()) {
-        await client.query(`DELETE FROM ${table}`);
+        if (scope === 'full') {
+          await client.query(`DELETE FROM ${table}`);
+        } else {
+          await deleteCompanyRows(client, table, actor.companyId);
+        }
       }
-      // Restore tables in topological order (handle self-referential manager_id cleanly)
+
       for (const table of BACKUP_TABLES_ORDER) {
         const rows = snapshot.tables[table] || [];
         restoredCounts[table] = rows.length;
@@ -239,36 +366,53 @@ export async function registerOpsRoutes(
               await client.query(`UPDATE employees SET manager_id = $1 WHERE id = $2`, [row.manager_id, row.id]);
             }
           }
+        } else if (table === 'event_ledger' && scope === 'company') {
+          // Omit explicit seq during single-company restore so it never collides with other companies' ledger seqs
+          for (const row of rows) {
+            const { seq: _omit, ...withoutSeq } = row;
+            await insertRow(client, table, withoutSeq);
+          }
         } else {
           for (const row of rows) {
             await insertRow(client, table, row);
           }
         }
       }
-      // Reset event_ledger sequence to max seq
+
       await client.query(
         `SELECT setval(pg_get_serial_sequence('event_ledger', 'seq'), COALESCE((SELECT MAX(seq) FROM event_ledger), 1), true)`
       );
+
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: 'backup.restored',
+        actorId: actor.employeeId || null,
+        entityType: 'company',
+        entityId: actor.companyId,
+        payload: { scope, verifiedChecksum: actualChecksum, tablesRestored: BACKUP_TABLES_ORDER.length }
+      }, client);
     });
 
     return {
       ok: true,
+      scope,
       verifiedChecksum: actualChecksum,
       restoredTables: BACKUP_TABLES_ORDER.length,
       restoredCounts
     };
   });
 
-  // Crash Recovery & Event Replay: scans active orders, reconciles runtime adapter via idempotency key without double execution!
-  app.post('/api/recovery/replay', async (req) => {
+  // Crash Recovery & Event Replay
+  app.post('/api/recovery/replay', async (req, reply) => {
     const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
     const companyRes = await pool.query(`SELECT * FROM companies WHERE id = $1`, [actor.companyId]);
     const company = companyRes.rows[0];
     const adapter = deps.runtimeRegistry.get(company.runtime_adapter as RuntimeAdapterName);
 
     const activeOrders = await pool.query(
       `SELECT w.*, e.code AS assignee_code, e.name AS assignee_name, e.title AS assignee_title,
-              e.model_profile, e.fallback_models, e.allowed_tools
+              e.is_human AS assignee_is_human, e.model_profile, e.fallback_models, e.allowed_tools
        FROM work_orders w
        LEFT JOIN employees e ON e.id = w.assignee_id
        WHERE w.company_id = $1 AND w.status IN ('dispatched', 'in_progress')`,
@@ -277,10 +421,19 @@ export async function registerOpsRoutes(
 
     const reconciled: Array<{ workOrderCode: string; action: string; idempotentReplay: boolean; runtimeTaskRef: string }> = [];
     for (const wo of activeOrders.rows) {
+      if (wo.assignee_is_human || wo.runtime_adapter === 'human') {
+        reconciled.push({
+          workOrderCode: wo.code,
+          action: '真人岗位协同工单，跳过 AI 执行底座回放',
+          idempotentReplay: true,
+          runtimeTaskRef: 'human'
+        });
+        continue;
+      }
+
       let idempotentReplay = false;
       let taskRef = wo.runtime_task_ref as string | null;
 
-      // CRITICAL GUARD: Never overwrite a real remote OpenMausBot handle (omb:...) with a mock compat handle!
       const isOmbCompat =
         company.runtime_adapter === 'openmausbot' &&
         deps.runtimeRegistry.getOpenMausBot().getMode() === 'embedded-compat';
@@ -308,7 +461,6 @@ export async function registerOpsRoutes(
         }
       }
 
-      // Re-dispatch with exact same idempotency_key so runtime guarantees no duplicate execution
       const ack = await adapter.dispatchTask({
         idempotencyKey: `${wo.idempotency_key}:attempt:${Number(wo.reject_count) + 1}`,
         companyId: actor.companyId,
@@ -318,7 +470,7 @@ export async function registerOpsRoutes(
         employeeCode: wo.assignee_code || 'EMP-000',
         employeeName: wo.assignee_name || '待命员工',
         employeeTitle: wo.assignee_title || '专员',
-        modelProfile: wo.model_profile || 'anthropic/claude-3.7-sonnet',
+        modelProfile: wo.model_profile || 'group/moa',
         fallbackModels: Array.isArray(wo.fallback_models) ? wo.fallback_models : [],
         allowedTools: Array.isArray(wo.allowed_tools) ? wo.allowed_tools : [],
         deliverableSpec: wo.deliverable_spec,

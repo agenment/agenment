@@ -3,6 +3,11 @@ import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import {
+  assertEmployeeInCompany,
+  assertUuidParam,
+  assertWorkOrderInCompany
+} from '../lib/tenant.js';
 
 export async function registerLockRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/locks', async (req) => {
@@ -29,6 +34,14 @@ export async function registerLockRoutes(app: FastifyInstance): Promise<void> {
     }).parse(req.body);
 
     const holderId = body.holderEmployeeId || actor.employeeId;
+    if (!holderId) {
+      return reply.code(400).send({ error: 'holder_required', message: '请指定持锁员工' });
+    }
+    await assertEmployeeInCompany(actor.companyId, holderId, { label: '持锁员工' });
+    if (body.workOrderId) {
+      await assertWorkOrderInCompany(actor.companyId, body.workOrderId);
+    }
+
     const existing = await pool.query(
       `SELECT l.*, e.name AS holder_name, e.code AS holder_code
        FROM resource_locks l
@@ -62,13 +75,13 @@ export async function registerLockRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/locks/:id/release', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '文件锁 ID');
     const res = await pool.query(
       `UPDATE resource_locks SET status = 'released', released_at = NOW()
-       WHERE id = $1 AND company_id = $2 RETURNING *`,
+       WHERE id = $1 AND company_id = $2 AND status = 'active' RETURNING *`,
       [id, actor.companyId]
     );
-    if (!res.rowCount) return reply.code(404).send({ error: 'lock_not_found' });
+    if (!res.rowCount) return reply.code(404).send({ error: 'lock_not_found', message: '文件锁不存在、已释放或不属于当前公司' });
     await appendLedgerEvent({
       companyId: actor.companyId,
       eventType: 'resource_lock.released',
@@ -80,7 +93,6 @@ export async function registerLockRoutes(app: FastifyInstance): Promise<void> {
     return { lock: res.rows[0] };
   });
 
-  // Merge conflict check comparing lock baseVersion against current headVersion
   app.post('/api/locks/check-conflict', async (req) => {
     const actor = await resolveContext(req);
     const body = z.object({

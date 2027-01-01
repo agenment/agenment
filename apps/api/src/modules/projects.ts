@@ -1,8 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { pool } from '../db/pool.js';
-import { resolveContext } from '../lib/auth.js';
+import { pool, withTx } from '../db/pool.js';
+import { requireRoles, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import {
+  assertEmployeeInCompany,
+  assertUuidParam,
+  generateProjectCode
+} from '../lib/tenant.js';
 
 export interface ProjectSummaryRow {
   id: string;
@@ -47,9 +52,9 @@ export async function fetchCompanyProjects(companyId: string): Promise<ProjectSu
   const [projRes, woRes, delivRes, wiRes, empRes] = await Promise.all([
     pool.query(
       `SELECT p.*,
-              le.name AS lead_name, le.title AS lead_title, ld.floor_no AS lead_floor_no
+              le.name AS lead_name, le.title AS lead_title, le.active AS lead_active, ld.floor_no AS lead_floor_no
        FROM projects p
-       LEFT JOIN employees le ON le.id = p.lead_employee_id
+       LEFT JOIN employees le ON le.id = p.lead_employee_id AND le.active = TRUE
        LEFT JOIN departments ld ON ld.id = le.department_id
        WHERE p.company_id = $1
        ORDER BY CASE p.status WHEN 'active' THEN 0 WHEN 'planning' THEN 1 WHEN 'on_hold' THEN 2 ELSE 3 END, p.code ASC`,
@@ -66,17 +71,20 @@ export async function fetchCompanyProjects(companyId: string): Promise<ProjectSu
        ORDER BY w.updated_at DESC`,
       [companyId]
     ),
+    // Unified COALESCE(d.project_id, w.project_id) matching /api/deliverables 100%!
     pool.query(
-      `SELECT project_id, count(*)::int AS cnt
-       FROM deliverables
-       WHERE company_id = $1 AND project_id IS NOT NULL
-       GROUP BY project_id`,
+      `SELECT COALESCE(d.project_id, w.project_id) AS resolved_project_id, count(*)::int AS cnt
+       FROM deliverables d
+       LEFT JOIN work_orders w ON w.id = d.work_order_id
+       WHERE d.company_id = $1 AND COALESCE(d.project_id, w.project_id) IS NOT NULL
+       GROUP BY COALESCE(d.project_id, w.project_id)`,
       [companyId]
     ),
     pool.query(
-      `SELECT project_id, owner_id
-       FROM work_items
-       WHERE company_id = $1 AND project_id IS NOT NULL AND owner_id IS NOT NULL`,
+      `SELECT COALESCE(wi.project_id, w.project_id) AS resolved_project_id, wi.owner_id
+       FROM work_items wi
+       LEFT JOIN work_orders w ON w.id = wi.work_order_id
+       WHERE wi.company_id = $1 AND COALESCE(wi.project_id, w.project_id) IS NOT NULL AND wi.owner_id IS NOT NULL`,
       [companyId]
     ),
     pool.query(
@@ -104,19 +112,20 @@ export async function fetchCompanyProjects(companyId: string): Promise<ProjectSu
   }
 
   const delivCountByProj = new Map<string, number>();
-  for (const d of delivRes.rows) delivCountByProj.set(d.project_id, Number(d.cnt));
+  for (const d of delivRes.rows) delivCountByProj.set(d.resolved_project_id, Number(d.cnt));
 
   return projRes.rows.map((p) => {
     const orders = woRes.rows.filter((w) => w.project_id === p.id);
     const memberSet = new Set<string>();
-    if (p.lead_employee_id && empMap.has(p.lead_employee_id)) memberSet.add(p.lead_employee_id);
+    const activeLeadId = p.lead_employee_id && empMap.has(p.lead_employee_id) ? p.lead_employee_id : null;
+    if (activeLeadId) memberSet.add(activeLeadId);
     for (const w of orders) {
       if (w.assignee_id && empMap.has(w.assignee_id)) memberSet.add(w.assignee_id);
       if (w.reviewer_id && empMap.has(w.reviewer_id)) memberSet.add(w.reviewer_id);
       if (w.dispatcher_id && empMap.has(w.dispatcher_id)) memberSet.add(w.dispatcher_id);
     }
     for (const wi of wiRes.rows) {
-      if (wi.project_id === p.id && wi.owner_id && empMap.has(wi.owner_id)) {
+      if (wi.resolved_project_id === p.id && wi.owner_id && empMap.has(wi.owner_id)) {
         memberSet.add(wi.owner_id);
       }
     }
@@ -155,10 +164,10 @@ export async function fetchCompanyProjects(companyId: string): Promise<ProjectSu
       summary: p.summary,
       status: p.status,
       accent_color: p.accent_color,
-      lead_employee_id: p.lead_employee_id,
-      lead_name: p.lead_name,
-      lead_title: p.lead_title,
-      lead_floor_no: p.lead_floor_no != null ? Number(p.lead_floor_no) : null,
+      lead_employee_id: activeLeadId,
+      lead_name: activeLeadId ? p.lead_name : null,
+      lead_title: activeLeadId ? p.lead_title : null,
+      lead_floor_no: activeLeadId && p.lead_floor_no != null ? Number(p.lead_floor_no) : null,
       target_date: p.target_date,
       total_work_orders: totalOrders,
       delivered_work_orders: deliveredOrders,
@@ -191,6 +200,7 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
 
   app.post('/api/projects', async (req, reply) => {
     const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
     const body = z.object({
       name: z.string().min(2).max(120),
       summary: z.string().max(600).optional().default(''),
@@ -200,33 +210,36 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
       targetDate: z.string().nullable().optional()
     }).parse(req.body);
 
-    const cntRes = await pool.query(`SELECT count(*)::int AS c FROM projects WHERE company_id = $1`, [actor.companyId]);
-    const code = `PRJ-${String((cntRes.rows[0].c as number) + 1).padStart(3, '0')}`;
+    if (body.leadEmployeeId) {
+      await assertEmployeeInCompany(actor.companyId, body.leadEmployeeId, { label: '项目负责人' });
+    }
 
-    const created = await pool.query(
-      `INSERT INTO projects (company_id, code, name, summary, status, accent_color, lead_employee_id, target_date)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-       RETURNING *`,
-      [
-        actor.companyId,
-        code,
-        body.name.trim(),
-        body.summary.trim(),
-        body.status,
-        body.accentColor,
-        body.leadEmployeeId ?? (actor.employeeId || null),
-        body.targetDate ?? null
-      ]
-    );
-
-    const project = created.rows[0];
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: 'project.created',
-      actorId: actor.employeeId || null,
-      entityType: 'project',
-      entityId: project.id,
-      payload: { code: project.code, name: project.name, status: project.status }
+    const project = await withTx(async (client) => {
+      const code = await generateProjectCode(actor.companyId, client);
+      const created = await client.query(
+        `INSERT INTO projects (company_id, code, name, summary, status, accent_color, lead_employee_id, target_date)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         RETURNING *`,
+        [
+          actor.companyId,
+          code,
+          body.name.trim(),
+          body.summary.trim(),
+          body.status,
+          body.accentColor,
+          body.leadEmployeeId ?? (actor.employeeId || null),
+          body.targetDate ?? null
+        ]
+      );
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: 'project.created',
+        actorId: actor.employeeId || null,
+        entityType: 'project',
+        entityId: created.rows[0].id,
+        payload: { code: created.rows[0].code, name: created.rows[0].name, status: created.rows[0].status }
+      }, client);
+      return created.rows[0];
     });
 
     return reply.code(201).send({ project });
@@ -234,7 +247,8 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
 
   app.patch('/api/projects/:id', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const id = assertUuidParam((req.params as { id: string }).id, '项目 ID');
     const body = z.object({
       name: z.string().min(2).max(120).optional(),
       summary: z.string().max(600).optional(),
@@ -244,14 +258,18 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
       targetDate: z.string().nullable().optional()
     }).parse(req.body);
 
+    if (body.leadEmployeeId) {
+      await assertEmployeeInCompany(actor.companyId, body.leadEmployeeId, { label: '项目负责人' });
+    }
+
     const updated = await pool.query(
       `UPDATE projects
        SET name = COALESCE($3, name),
            summary = COALESCE($4, summary),
            status = COALESCE($5, status),
            accent_color = COALESCE($6, accent_color),
-           lead_employee_id = COALESCE($7, lead_employee_id),
-           target_date = COALESCE($8, target_date),
+           lead_employee_id = CASE WHEN $7::boolean THEN $8::uuid ELSE lead_employee_id END,
+           target_date = CASE WHEN $9::boolean THEN $10::timestamptz ELSE target_date END,
            updated_at = NOW()
        WHERE id = $1 AND company_id = $2
        RETURNING *`,
@@ -262,8 +280,10 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
         body.summary ?? null,
         body.status ?? null,
         body.accentColor ?? null,
-        body.leadEmployeeId === undefined ? null : body.leadEmployeeId,
-        body.targetDate === undefined ? null : body.targetDate
+        body.leadEmployeeId !== undefined,
+        body.leadEmployeeId ?? null,
+        body.targetDate !== undefined,
+        body.targetDate ?? null
       ]
     );
     if (!updated.rowCount) return reply.code(404).send({ error: 'project_not_found' });

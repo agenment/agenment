@@ -4,6 +4,7 @@ import { pool } from '../db/pool.js';
 import { requireRoles, resolveContext } from '../lib/auth.js';
 import { encryptSecret } from '../lib/crypto.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import { assertEmployeeInCompany, assertUuidParam } from '../lib/tenant.js';
 
 export async function registerSecretRoutes(app: FastifyInstance): Promise<void> {
   // Never returns plaintext secret value!
@@ -17,12 +18,12 @@ export async function registerSecretRoutes(app: FastifyInstance): Promise<void> 
       ),
       pool.query(
         `SELECT g.id, g.secret_id, g.employee_id, g.revoked_at, g.created_at,
-                e.name AS employee_name, e.code AS employee_code, e.active AS employee_active
+                e.name AS employee_name, e.code AS employee_code, e.title AS employee_title, e.active AS employee_active
          FROM secret_grants g
          JOIN secrets s ON s.id = g.secret_id
          JOIN employees e ON e.id = g.employee_id
-         WHERE s.company_id = $1
-         ORDER BY g.created_at DESC`,
+         WHERE s.company_id = $1 AND e.company_id = $1
+         ORDER BY g.revoked_at NULLS FIRST, g.created_at DESC`,
         [actor.companyId]
       )
     ]);
@@ -76,13 +77,31 @@ export async function registerSecretRoutes(app: FastifyInstance): Promise<void> 
   app.post('/api/secrets/:id/grant', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss'], reply)) return;
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '密钥 ID');
     const body = z.object({ employeeId: z.string().uuid() }).parse(req.body);
+
+    // Strictly verify BOTH the secret and target employee belong to actor.companyId!
+    const secRes = await pool.query(
+      `SELECT id, name FROM secrets WHERE id = $1 AND company_id = $2 LIMIT 1`,
+      [id, actor.companyId]
+    );
+    if (!secRes.rowCount) {
+      return reply.code(404).send({ error: 'secret_not_found', message: '密钥不存在或不属于当前公司' });
+    }
+    const targetEmp = await assertEmployeeInCompany(actor.companyId, body.employeeId, { label: '授权目标员工' });
+
+    const existingActive = await pool.query(
+      `SELECT * FROM secret_grants WHERE secret_id = $1 AND employee_id = $2 AND revoked_at IS NULL LIMIT 1`,
+      [id, targetEmp.id]
+    );
+    if (existingActive.rowCount) {
+      return reply.code(200).send({ grant: existingActive.rows[0], alreadyGranted: true });
+    }
 
     const res = await pool.query(
       `INSERT INTO secret_grants (secret_id, employee_id, granted_by)
        VALUES ($1,$2,$3) RETURNING *`,
-      [id, body.employeeId, actor.employeeId || null]
+      [id, targetEmp.id, actor.employeeId || null]
     );
     await appendLedgerEvent({
       companyId: actor.companyId,
@@ -90,7 +109,7 @@ export async function registerSecretRoutes(app: FastifyInstance): Promise<void> 
       actorId: actor.employeeId || null,
       entityType: 'secret',
       entityId: id,
-      payload: { employeeId: body.employeeId }
+      payload: { secretName: secRes.rows[0].name, employeeId: targetEmp.id, employeeCode: targetEmp.code }
     });
     return reply.code(201).send({ grant: res.rows[0] });
   });
@@ -98,12 +117,23 @@ export async function registerSecretRoutes(app: FastifyInstance): Promise<void> 
   app.post('/api/secrets/grants/:grantId/revoke', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss'], reply)) return;
-    const { grantId } = req.params as { grantId: string };
+    const grantId = assertUuidParam((req.params as { grantId: string }).grantId, '授权记录 ID');
+
+    // Strictly verify the grant's parent secret belongs to actor.companyId!
     const res = await pool.query(
-      `UPDATE secret_grants SET revoked_at = NOW() WHERE id = $1 RETURNING *`,
-      [grantId]
+      `UPDATE secret_grants g
+       SET revoked_at = NOW()
+       FROM secrets s
+       WHERE g.id = $1
+         AND g.secret_id = s.id
+         AND s.company_id = $2
+         AND g.revoked_at IS NULL
+       RETURNING g.*`,
+      [grantId, actor.companyId]
     );
-    if (!res.rowCount) return reply.code(404).send({ error: 'grant_not_found' });
+    if (!res.rowCount) {
+      return reply.code(404).send({ error: 'grant_not_found', message: '授权记录不存在、已吊销或不属于当前公司' });
+    }
     await appendLedgerEvent({
       companyId: actor.companyId,
       eventType: 'secret.revoked',

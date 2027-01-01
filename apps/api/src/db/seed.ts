@@ -95,7 +95,8 @@ export const WEEKLY_REPORT_GRAPH: WorkflowGraph = {
     { id: 'e7', source: 'n_compile', target: 'n_review' },
     { id: 'e8', source: 'n_review', target: 'n_cond', conditionLabel: '检查通过' },
     { id: 'e9', source: 'n_review', target: 'n_compile', conditionLabel: '打回重做' },
-    { id: 'e10', source: 'n_cond', target: 'n_approve', conditionLabel: '需总监批' },
+    { id: 'e10', source: 'n_cond', target: 'n_approve', conditionLabel: '含对外披露' },
+    { id: 'e12', source: 'n_cond', target: 'n_end', conditionLabel: '内部归档免批' },
     { id: 'e11', source: 'n_approve', target: 'n_end', conditionLabel: '已批准' }
   ]
 };
@@ -450,11 +451,11 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
       [companyId, policyExt.rows[0].id, wo4.rows[0].id, empByCode.get('EMP-019')!]
     );
 
-    // Seed Open Escalation (Stuck employee demo)
+    // Seed Open Escalation (Stuck employee demo - EMP-014 permission request independent of EMP-012's WO-2026-002)
     await client.query(
       `INSERT INTO escalations (company_id, employee_id, work_order_id, reason_type, severity, message, status, notified_channels)
-       VALUES ($1, $2, $3, 'permission_request', 'high', '运维与虚拟化工程师申请访问虚拟化集群只读指标令牌，已暂停等待总监授权。', 'open', '["feishu_alert","web_realtime"]'::jsonb)`,
-      [companyId, empByCode.get('EMP-014')!, wo2.rows[0].id]
+       VALUES ($1, $2, NULL, 'permission_request', 'high', '运维与虚拟化工程师申请访问虚拟化集群只读指标令牌，已暂停等待总监授权。', 'open', '["feishu_alert","web_realtime"]'::jsonb)`,
+      [companyId, empByCode.get('EMP-014')!]
     );
 
     // Seed Employee Memories
@@ -466,7 +467,7 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
       [companyId, empByCode.get('EMP-013')!, wo1.rows[0].id, empByCode.get('EMP-008')!, wo3.rows[0].id]
     );
 
-    // Seed Work Items (all 4 types: task, event, goal, work_order)
+    // Seed Work Items (all 4 types + complete 1:1 linkage for all 5 seeded work orders including WO-2026-005!)
     await client.query(
       `INSERT INTO work_items (company_id, item_type, title, description, status, priority, owner_id, department_id, work_order_id, position)
        VALUES
@@ -476,7 +477,8 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
        ($1, 'work_order', '升级三维大楼事件回放组件', '与工单 WO-2026-002 状态联动。', 'in_progress', 'high', $5, $9, $10, 3),
        ($1, 'work_order', '调研 OpenMausBot 与 OpenMA 沙箱切换对比', '与工单 WO-2026-003 状态联动，待检查。', 'in_review', 'high', $6, $11, $12, 1),
        ($1, 'work_order', '向外部合作方发送技术方案文档', '与工单 WO-2026-004 状态联动，等待总监批准。', 'blocked', 'urgent', $13, $14, $15, 1),
-       ($1, 'work_order', '完成核心推理服务接口压测报告', '与工单 WO-2026-001 状态联动，已过检交付。', 'done', 'medium', $16, $9, $17, 1)`,
+       ($1, 'work_order', '完成核心推理服务接口压测报告', '与工单 WO-2026-001 状态联动，已过检交付。', 'done', 'medium', $16, $9, $17, 1),
+       ($1, 'work_order', '梳理下季度 GPU 节点扩容清单', '与工单 WO-2026-005 状态联动，待澄清交付要素。', 'backlog', 'high', $18, $7, $19, 2)`,
       [
         companyId,
         empByCode.get('EMP-001')!,
@@ -494,18 +496,21 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
         deptByCode.get('lobby')!,
         wo4.rows[0].id,
         empByCode.get('EMP-013')!,
-        wo1.rows[0].id
+        wo1.rows[0].id,
+        empByCode.get('EMP-002')!,
+        wo5.rows[0].id
       ]
     );
 
-    // Seed Cost Records
+    // Seed Cost Records (aligned 1:1 with work_orders.cost_usd + workflow record)
     await client.query(
       `INSERT INTO cost_records (company_id, employee_id, department_id, work_order_id, workflow_id, provider, model_requested, model_actual, fallback_used, prompt_tokens, completion_tokens, cost_usd, latency_ms)
        VALUES
-       ($1, $2, $6, $9, NULL, 'openrouter', 'openai/gpt-4.1', 'openai/gpt-4.1', FALSE, 42000, 18000, 0.4280, 1820),
-       ($1, $3, $6, $10, NULL, 'openrouter', 'anthropic/claude-3.7-sonnet', 'anthropic/claude-3.7-sonnet', FALSE, 31000, 14500, 0.3120, 1650),
-       ($1, $4, $7, $11, NULL, 'openrouter', 'deepseek/deepseek-r1', 'anthropic/claude-3.7-sonnet', TRUE, 54000, 22000, 0.5640, 2940),
-       ($1, $5, $8, NULL, $12, 'openrouter', 'google/gemini-2.5-flash', 'google/gemini-2.5-flash', FALSE, 18500, 6200, 0.0420, 910)`,
+       ($1, $2, $6, $9, NULL, 'openrouter', 'codex/gpt-6.2-sol', 'codex/gpt-6.2-sol', FALSE, 42000, 18000, 0.4280, 1820),
+       ($1, $3, $6, $10, NULL, 'openrouter', 'codex/gpt-6.1-terra', 'codex/gpt-6.1-terra', FALSE, 31000, 14500, 0.3120, 1650),
+       ($1, $4, $7, $11, NULL, 'openrouter', 'codex/gpt-6.3-astra', 'group/moa', TRUE, 54000, 22000, 0.5640, 2940),
+       ($1, $13, $14, $15, NULL, 'openrouter', 'group/subfree', 'group/subfree', FALSE, 9200, 3800, 0.0890, 740),
+       ($1, $5, $8, NULL, $12, 'openrouter', 'zhipu/glm-5.4', 'zhipu/glm-5.4', FALSE, 18500, 6200, 0.0420, 910)`,
       [
         companyId,
         empByCode.get('EMP-013')!,
@@ -518,7 +523,10 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
         wo1.rows[0].id,
         wo2.rows[0].id,
         wo3.rows[0].id,
-        workflowId
+        workflowId,
+        empByCode.get('EMP-019')!,
+        deptByCode.get('lobby')!,
+        wo4.rows[0].id
       ]
     );
 

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   QUALITY_GATE_DEFS,
   canTransitionWorkOrder,
+  formatWorkOrderStatus,
   type QualityGateKey,
   type RuntimeAdapterName,
   type WorkOrderStatus,
@@ -19,76 +20,26 @@ import { pool, withTx } from '../db/pool.js';
 import { requireRoles, resolveContext } from '../lib/auth.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import {
+  assertProjectInCompany,
+  assertUuidParam,
+  generateWorkOrderCode
+} from '../lib/tenant.js';
+import {
+  ensureWorkOrderGates,
+  syncWorkItemForOrder,
+  transitionWorkOrder,
+  verifyReadyForReview,
+  workOrderStatusToItemStatus
+} from '../lib/work-order-state.js';
 import { assembleDispatchContext } from './memory.js';
 import { checkEmployeeBudget, invokeModelGateway } from './model-gateway.js';
 
-async function ensureWorkOrderGates(companyId: string, workOrderId: string, reset = false): Promise<void> {
-  if (reset) {
-    await pool.query(
-      `UPDATE work_order_gates SET status = 'pending', summary = '', output_excerpt = '', checked_by = NULL, checked_at = NULL
-       WHERE work_order_id = $1`,
-      [workOrderId]
-    );
-  }
-  for (const g of QUALITY_GATE_DEFS) {
-    await pool.query(
-      `INSERT INTO work_order_gates (company_id, work_order_id, gate_order, gate_key, label, status)
-       VALUES ($1,$2,$3,$4,$5,'pending')
-       ON CONFLICT (work_order_id, gate_key) DO NOTHING`,
-      [companyId, workOrderId, g.order, g.key, g.label]
-    );
-  }
-}
+export { syncWorkItemForOrder, workOrderStatusToItemStatus };
 
 export interface WorkOrderDeps {
   runtimeRegistry: RuntimeAdapterRegistry;
   workstationRegistry: WorkstationProviderRegistry;
-}
-
-export function workOrderStatusToItemStatus(status: WorkOrderStatus): 'backlog' | 'in_progress' | 'in_review' | 'blocked' | 'done' {
-  switch (status) {
-    case 'intake':
-    case 'need_clarify':
-    case 'dispatched':
-      return 'backlog';
-    case 'in_progress':
-      return 'in_progress';
-    case 'in_review':
-      return 'in_review';
-    case 'waiting_approval':
-    case 'escalated':
-    case 'rejected':
-      return 'blocked';
-    case 'delivered':
-      return 'done';
-  }
-}
-
-export async function syncWorkItemForOrder(
-  companyId: string,
-  workOrderId: string,
-  title: string,
-  status: WorkOrderStatus,
-  ownerId: string | null,
-  projectId?: string | null
-): Promise<void> {
-  const itemStatus = workOrderStatusToItemStatus(status);
-  const existing = await pool.query(
-    `SELECT id FROM work_items WHERE company_id = $1 AND work_order_id = $2 LIMIT 1`,
-    [companyId, workOrderId]
-  );
-  if (existing.rowCount) {
-    await pool.query(
-      `UPDATE work_items SET status = $2, owner_id = COALESCE($3, owner_id), project_id = COALESCE($4, project_id), updated_at = NOW() WHERE id = $1`,
-      [existing.rows[0].id, itemStatus, ownerId, projectId ?? null]
-    );
-  } else {
-    await pool.query(
-      `INSERT INTO work_items (company_id, item_type, title, description, status, priority, owner_id, work_order_id, project_id)
-       VALUES ($1, 'work_order', $2, '与工单状态机双向联动', $3, 'high', $4, $5, $6)`,
-      [companyId, title, itemStatus, ownerId, workOrderId, projectId ?? null]
-    );
-  }
 }
 
 export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOrderDeps): Promise<void> {
@@ -102,12 +53,13 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       filterSql += ` AND w.status = $${params.length}`;
     }
     if (projectId) {
+      assertUuidParam(projectId, '项目 ID');
       params.push(projectId);
       filterSql += ` AND w.project_id = $${params.length}`;
     }
     const res = await pool.query(
       `SELECT w.*,
-              a.name AS assignee_name, a.code AS assignee_code, a.title AS assignee_title,
+              a.name AS assignee_name, a.code AS assignee_code, a.title AS assignee_title, a.is_human AS assignee_is_human,
               r.name AS reviewer_name, r.code AS reviewer_code, r.title AS reviewer_title,
               d.name AS dispatcher_name,
               p.code AS project_code, p.name AS project_name, p.accent_color AS project_color,
@@ -129,11 +81,11 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
 
   app.get('/api/work-orders/:id', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const [orderRes, evRes, revRes, delivRes, gateRes] = await Promise.all([
       pool.query(
         `SELECT w.*,
-                a.name AS assignee_name, a.code AS assignee_code, a.title AS assignee_title,
+                a.name AS assignee_name, a.code AS assignee_code, a.title AS assignee_title, a.is_human AS assignee_is_human,
                 r.name AS reviewer_name, r.code AS reviewer_code, r.title AS reviewer_title,
                 p.code AS project_code, p.name AS project_name, p.accent_color AS project_color
          FROM work_orders w
@@ -143,18 +95,18 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
          WHERE w.id = $1 AND w.company_id = $2`,
         [id, actor.companyId]
       ),
-      pool.query(`SELECT * FROM work_order_evidences WHERE work_order_id = $1 ORDER BY created_at ASC`, [id]),
+      pool.query(`SELECT * FROM work_order_evidences WHERE work_order_id = $1 AND company_id = $2 ORDER BY created_at ASC`, [id, actor.companyId]),
       pool.query(
         `SELECT rv.*, e.name AS reviewer_name, e.title AS reviewer_title
          FROM work_order_reviews rv
          JOIN employees e ON e.id = rv.reviewer_id
-         WHERE rv.work_order_id = $1 ORDER BY rv.created_at DESC`,
-        [id]
+         WHERE rv.work_order_id = $1 AND rv.company_id = $2 ORDER BY rv.created_at DESC`,
+        [id, actor.companyId]
       ),
-      pool.query(`SELECT * FROM deliverables WHERE work_order_id = $1 ORDER BY version DESC`, [id]),
-      pool.query(`SELECT * FROM work_order_gates WHERE work_order_id = $1 ORDER BY gate_order ASC`, [id])
+      pool.query(`SELECT * FROM deliverables WHERE work_order_id = $1 AND company_id = $2 ORDER BY version DESC`, [id, actor.companyId]),
+      pool.query(`SELECT * FROM work_order_gates WHERE work_order_id = $1 AND company_id = $2 ORDER BY gate_order ASC`, [id, actor.companyId])
     ]);
-    if (!orderRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
+    if (!orderRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found', message: '工单不存在或不属于当前公司' });
     return {
       workOrder: orderRes.rows[0],
       evidences: evRes.rows,
@@ -179,6 +131,10 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       idempotencyKey: z.string().optional()
     }).parse(req.body);
 
+    if (body.projectId) {
+      await assertProjectInCompany(actor.companyId, body.projectId);
+    }
+
     const idemKey = body.idempotencyKey || `wo_${crypto.randomBytes(8).toString('hex')}`;
     const existing = await pool.query(
       `SELECT * FROM work_orders WHERE company_id = $1 AND idempotency_key = $2`,
@@ -194,95 +150,107 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     if (body.acceptanceCriteria.length === 0) questions.push('请明确至少一条可核验的验收标准');
 
     const status: WorkOrderStatus = questions.length > 0 ? 'need_clarify' : 'intake';
-    const countRes = await pool.query(`SELECT count(*)::int AS c FROM work_orders WHERE company_id = $1`, [actor.companyId]);
-    const code = `WO-${new Date().getFullYear()}-${String((countRes.rows[0].c as number) + 1).padStart(3, '0')}`;
 
-    const created = await pool.query(
-      `INSERT INTO work_orders (
-         company_id, code, title, raw_request, deliverable_spec, due_at, acceptance_criteria,
-         acceptance_locked, clarification_questions, status, source_type, dispatcher_id,
-         target_resource_uri, project_id, idempotency_key
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11,$12,$13,$14,$15)
-       RETURNING *`,
-      [
-        actor.companyId,
-        code,
-        body.title,
-        body.rawRequest,
-        body.deliverableSpec,
-        body.dueAt ?? null,
-        JSON.stringify(body.acceptanceCriteria),
-        status === 'intake',
-        JSON.stringify(questions),
-        status,
-        body.sourceType,
-        actor.employeeId || null,
-        body.targetResourceUri ?? null,
-        body.projectId ?? null,
-        idemKey
-      ]
-    );
-    const wo = created.rows[0];
-    await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, status, actor.employeeId || null, body.projectId ?? null);
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: status === 'need_clarify' ? 'work_order.clarification_requested' : 'work_order.intake_ready',
-      actorId: actor.employeeId || null,
-      entityType: 'work_order',
-      entityId: wo.id,
-      payload: { code: wo.code, status, questions },
-      idempotencyKey: idemKey
+    const wo = await withTx(async (client) => {
+      const code = await generateWorkOrderCode(actor.companyId, client);
+      const created = await client.query(
+        `INSERT INTO work_orders (
+           company_id, code, title, raw_request, deliverable_spec, due_at, acceptance_criteria,
+           acceptance_locked, clarification_questions, status, source_type, dispatcher_id,
+           target_resource_uri, project_id, idempotency_key
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11,$12,$13,$14,$15)
+         RETURNING *`,
+        [
+          actor.companyId,
+          code,
+          body.title,
+          body.rawRequest,
+          body.deliverableSpec,
+          body.dueAt ?? null,
+          JSON.stringify(body.acceptanceCriteria),
+          status === 'intake',
+          JSON.stringify(questions),
+          status,
+          body.sourceType,
+          actor.employeeId || null,
+          body.targetResourceUri ?? null,
+          body.projectId ?? null,
+          idemKey
+        ]
+      );
+      const row = created.rows[0];
+      await syncWorkItemForOrder(actor.companyId, row.id, row.title, status, actor.employeeId || null, body.projectId ?? null, client);
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: status === 'need_clarify' ? 'work_order.clarification_requested' : 'work_order.intake_ready',
+        actorId: actor.employeeId || null,
+        entityType: 'work_order',
+        entityId: row.id,
+        payload: { code: row.code, status, questions },
+        idempotencyKey: idemKey
+      }, client);
+      return row;
     });
+
     return reply.code(201).send({ workOrder: wo, clarificationQuestions: questions, idempotentReplay: false });
   });
 
   // 2. Clarify: fills in missing deliverable/dueAt/acceptanceCriteria and locks acceptance criteria
   app.post('/api/work-orders/:id/clarify', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const body = z.object({
       deliverableSpec: z.string().min(2),
       dueAt: z.string().min(4),
       acceptanceCriteria: z.array(z.string().min(1)).min(1)
     }).parse(req.body);
 
-    const woRes = await pool.query(`SELECT * FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
-    if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
-    const wo = woRes.rows[0];
-    if (wo.acceptance_locked) {
-      return reply.code(403).send({
-        error: 'acceptance_criteria_locked',
-        message: '验收标准在接活时已写死锁定，禁止事后篡改'
-      });
-    }
+    const updated = await withTx(async (client) => {
+      const woRes = await client.query(
+        `SELECT * FROM work_orders WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+        [id, actor.companyId]
+      );
+      if (!woRes.rowCount) {
+        throw Object.assign(new Error('工单不存在或不属于当前公司'), { statusCode: 404, code: 'work_order_not_found' });
+      }
+      const wo = woRes.rows[0];
+      if (wo.status === 'delivered') {
+        throw Object.assign(new Error('已交付工单为终态，禁止修改'), { statusCode: 400, code: 'terminal_state_locked' });
+      }
+      if (wo.acceptance_locked) {
+        throw Object.assign(new Error('验收标准在接活时已写死锁定，禁止事后篡改'), { statusCode: 403, code: 'acceptance_criteria_locked' });
+      }
 
-    const updated = await pool.query(
-      `UPDATE work_orders
-       SET deliverable_spec = $2,
-           due_at = $3,
-           acceptance_criteria = $4::jsonb,
-           acceptance_locked = TRUE,
-           clarification_questions = '[]'::jsonb,
-           status = 'intake',
-           updated_at = NOW()
-       WHERE id = $1 RETURNING *`,
-      [id, body.deliverableSpec, body.dueAt, JSON.stringify(body.acceptanceCriteria)]
-    );
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: 'work_order.clarified_and_locked',
-      actorId: actor.employeeId || null,
-      entityType: 'work_order',
-      entityId: id,
-      payload: { code: wo.code, acceptanceCriteria: body.acceptanceCriteria }
+      const res = await client.query(
+        `UPDATE work_orders
+         SET deliverable_spec = $2,
+             due_at = $3,
+             acceptance_criteria = $4::jsonb,
+             acceptance_locked = TRUE,
+             clarification_questions = '[]'::jsonb,
+             status = 'intake',
+             updated_at = NOW()
+         WHERE id = $1 AND company_id = $5 RETURNING *`,
+        [id, body.deliverableSpec, body.dueAt, JSON.stringify(body.acceptanceCriteria), actor.companyId]
+      );
+      await syncWorkItemForOrder(actor.companyId, id, wo.title, 'intake', wo.assignee_id || actor.employeeId || null, wo.project_id, client);
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: 'work_order.clarified_and_locked',
+        actorId: actor.employeeId || null,
+        entityType: 'work_order',
+        entityId: id,
+        payload: { code: wo.code, acceptanceCriteria: body.acceptanceCriteria }
+      }, client);
+      return res.rows[0];
     });
-    return { workOrder: updated.rows[0] };
+    return { workOrder: updated };
   });
 
   // Guard against worker trying to mutate locked acceptance criteria
   app.patch('/api/work-orders/:id/acceptance-criteria', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const woRes = await pool.query(`SELECT * FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
     if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
     const wo = woRes.rows[0];
@@ -302,17 +270,17 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     }
     const body = z.object({ acceptanceCriteria: z.array(z.string().min(1)).min(1) }).parse(req.body);
     const updated = await pool.query(
-      `UPDATE work_orders SET acceptance_criteria = $2::jsonb, updated_at = NOW() WHERE id = $1 RETURNING *`,
-      [id, JSON.stringify(body.acceptanceCriteria)]
+      `UPDATE work_orders SET acceptance_criteria = $2::jsonb, updated_at = NOW() WHERE id = $1 AND company_id = $3 RETURNING *`,
+      [id, JSON.stringify(body.acceptanceCriteria), actor.companyId]
     );
     return { workOrder: updated.rows[0] };
   });
 
-  // 3. Dispatch: locks criteria, checks budget, acquires resource lock, allocates workstation compute, injects handbook+memory, invokes runtime adapter
+  // 3. Dispatch: locks criteria, cleans prior leases/stale locks on re-dispatch, guards human positions from AI billing
   app.post('/api/work-orders/:id/dispatch', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const body = z.object({
       assigneeId: z.string().uuid(),
       reviewerId: z.string().uuid(),
@@ -324,17 +292,19 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
     const wo = woRes.rows[0];
 
+    if (wo.status === 'delivered') {
+      return reply.code(400).send({ error: 'terminal_state_locked', message: '已交付工单为终态，禁止重新派单' });
+    }
     if (wo.status === 'need_clarify') {
       return reply.code(400).send({ error: 'needs_clarification', message: '工单要素不清，请先完成澄清补全交付物、截止时间与验收标准' });
     }
     if (!canTransitionWorkOrder(wo.status as WorkOrderStatus, 'dispatched') && wo.status !== 'dispatched') {
-      return reply.code(400).send({ error: 'invalid_transition', message: `当前状态「${wo.status}」不允许派单` });
+      return reply.code(400).send({ error: 'invalid_transition', message: `当前状态「${formatWorkOrderStatus(wo.status)}」不允许派单` });
     }
 
-    // Verify assignee and reviewer are distinct employees AND distinct positions
     const staffRes = await pool.query(
       `SELECT e.id, e.code, e.name, e.title, e.department_id, d.code AS department_code,
-              e.role_type, e.model_profile, e.fallback_models, e.allowed_tools, e.sensitive_isolated
+              e.role_type, e.is_human, e.model_profile, e.fallback_models, e.allowed_tools, e.sensitive_isolated
        FROM employees e
        JOIN departments d ON d.id = e.department_id
        WHERE e.company_id = $1 AND e.id IN ($2, $3) AND e.active = TRUE`,
@@ -343,7 +313,7 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     const assignee = staffRes.rows.find((e) => e.id === body.assigneeId);
     const reviewer = staffRes.rows.find((e) => e.id === body.reviewerId);
     if (!assignee || !reviewer) {
-      return reply.code(404).send({ error: 'employee_not_found', message: '施工者或检查者不存在或已停用' });
+      return reply.code(404).send({ error: 'employee_not_found', message: '施工者或检查者不存在、已停用或不属于当前公司' });
     }
     if (assignee.id === reviewer.id || assignee.title === reviewer.title) {
       return reply.code(400).send({
@@ -352,32 +322,58 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       });
     }
 
-    // Budget cap check before dispatch
-    const budget = await checkEmployeeBudget(actor.companyId, assignee.id);
-    if (!budget.allowed) {
-      await pool.query(
-        `INSERT INTO escalations (company_id, employee_id, work_order_id, reason_type, severity, message, notified_channels)
-         VALUES ($1,$2,$3,'model_error','critical',$4,'["feishu_alert","web_realtime"]'::jsonb)`,
-        [actor.companyId, assignee.id, wo.id, `${assignee.name} 本月费用已达 $${budget.spentUsd.toFixed(4)}（上限 $${budget.budgetUsd}），派单已自动拦截`]
-      );
-      await appendLedgerEvent({
-        companyId: actor.companyId,
-        eventType: 'dispatch.blocked_budget_exceeded',
-        actorId: actor.employeeId || null,
-        entityType: 'work_order',
-        entityId: wo.id,
-        payload: { assigneeCode: assignee.code, ...budget }
-      });
-      return reply.code(402).send({
-        error: 'budget_exceeded',
-        message: `员工「${assignee.name}」月度预算超限，已自动停派并告警`,
-        budget
-      });
+    const isHumanAssignee = Boolean(assignee.is_human) || assignee.model_profile === 'human/director';
+
+    // Budget cap check before AI dispatch (human positions do not consume AI model quota)
+    if (!isHumanAssignee) {
+      const budget = await checkEmployeeBudget(actor.companyId, assignee.id);
+      if (!budget.allowed) {
+        await pool.query(
+          `INSERT INTO escalations (company_id, employee_id, work_order_id, reason_type, severity, message, notified_channels)
+           VALUES ($1,$2,$3,'model_error','critical',$4,'["feishu_alert","web_realtime"]'::jsonb)`,
+          [actor.companyId, assignee.id, wo.id, `${assignee.name} 本月费用已达 $${budget.spentUsd.toFixed(4)}（上限 $${budget.budgetUsd}），派单已自动拦截`]
+        );
+        await appendLedgerEvent({
+          companyId: actor.companyId,
+          eventType: 'dispatch.blocked_budget_exceeded',
+          actorId: actor.employeeId || null,
+          entityType: 'work_order',
+          entityId: wo.id,
+          payload: { assigneeCode: assignee.code, ...budget }
+        });
+        return reply.code(402).send({
+          error: 'budget_exceeded',
+          message: `员工「${assignee.name}」月度预算超限，已自动停派并告警`,
+          budget
+        });
+      }
     }
 
-    // Acquire resource lock if target file/resource specified
+    // Reclaim any prior active compute leases for this work order before re-dispatch!
+    const priorLeases = await pool.query(
+      `UPDATE compute_allocations
+       SET status = 'reclaimed', reclaimed_at = NOW()
+       WHERE company_id = $1 AND work_order_id = $2 AND status = 'allocated'
+       RETURNING lease_id`,
+      [actor.companyId, wo.id]
+    );
+    const companyRes = await pool.query(`SELECT * FROM companies WHERE id = $1`, [actor.companyId]);
+    const company = companyRes.rows[0];
+    const providerName = company.workstation_provider as WorkstationProviderName;
+    const provider = deps.workstationRegistry.get(providerName);
+    for (const pl of priorLeases.rows) {
+      await provider.reclaimCompute(String(pl.lease_id)).catch(() => undefined);
+    }
+
+    // Resource lock handling: release old locks held by this work order on DIFFERENT URIs before acquiring new lock
     const resourceUri = body.targetResourceUri || wo.target_resource_uri;
     if (resourceUri) {
+      await pool.query(
+        `UPDATE resource_locks
+         SET status = 'released', released_at = NOW()
+         WHERE company_id = $1 AND work_order_id = $2 AND status = 'active' AND resource_uri <> $3`,
+        [actor.companyId, wo.id, resourceUri]
+      );
       const existingLock = await pool.query(
         `SELECT l.*, e.name AS holder_name, e.code AS holder_code
          FROM resource_locks l
@@ -399,17 +395,86 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
            VALUES ($1,$2,$3,$4,'v1','active')`,
           [actor.companyId, resourceUri, wo.id, assignee.id]
         );
+      } else if (existingLock.rows[0].holder_employee_id !== assignee.id) {
+        await pool.query(
+          `UPDATE resource_locks SET holder_employee_id = $2 WHERE id = $1`,
+          [existingLock.rows[0].id, assignee.id]
+        );
       }
     }
 
-    // Load company runtime adapter & workstation provider
-    const companyRes = await pool.query(`SELECT * FROM companies WHERE id = $1`, [actor.companyId]);
-    const company = companyRes.rows[0];
-    const adapterName = company.runtime_adapter as RuntimeAdapterName;
-    const providerName = company.workstation_provider as WorkstationProviderName;
-    const provider = deps.workstationRegistry.get(providerName);
+    // Assemble two-layer memory context (Department-scoped Company Handbook + Employee Memories)
+    const memoryCtx = await assembleDispatchContext(actor.companyId, assignee.id, assignee.department_code);
+    const handbookLines = memoryCtx.handbookEntries.map((h) => `[${h.auto_captured ? '打回沉淀' : '手册'}:${h.scope_tag}] ${h.title}: ${h.content}`);
+    const memoryLines = memoryCtx.employeeMemories.map((m) => `[${m.memory_type}] ${m.summary} ${m.lesson}`);
 
-    // Ensure workstation instance exists (dedicated if sensitive role, shared otherwise)
+    // Initialize / reset the 4 sequential quality gates for this execution attempt
+    await ensureWorkOrderGates(actor.companyId, wo.id, Number(wo.reject_count) > 0);
+
+    // HUMAN ASSIGNEE PATH: never triggers AI runtime adapter, never incurs AI model billing or model_error!
+    if (isHumanAssignee) {
+      const updatedHuman = await withTx(async (client) => {
+        const res = await client.query(
+          `UPDATE work_orders
+           SET assignee_id = $2,
+               reviewer_id = $3,
+               dispatcher_id = COALESCE($4, dispatcher_id),
+               target_resource_uri = COALESCE($5, target_resource_uri),
+               acceptance_locked = TRUE,
+               status = 'in_progress',
+               runtime_adapter = 'human',
+               runtime_task_ref = NULL,
+               compute_lease_id = NULL,
+               injected_handbook_ids = $6::jsonb,
+               started_at = COALESCE(started_at, NOW()),
+               last_heartbeat_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $1 AND company_id = $7
+           RETURNING *`,
+          [
+            wo.id,
+            assignee.id,
+            reviewer.id,
+            actor.employeeId || null,
+            resourceUri ?? null,
+            JSON.stringify(memoryCtx.handbookEntries.map((h) => h.id)),
+            actor.companyId
+          ]
+        );
+        await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, 'in_progress', assignee.id, wo.project_id, client);
+        await appendLedgerEvent({
+          companyId: actor.companyId,
+          eventType: 'work_order.dispatched_human',
+          actorId: assignee.id,
+          entityType: 'work_order',
+          entityId: wo.id,
+          payload: {
+            code: wo.code,
+            assigneeCode: assignee.code,
+            reviewerCode: reviewer.code,
+            mode: 'human_collaboration'
+          }
+        }, client);
+        return res.rows[0];
+      });
+
+      return {
+        workOrder: updatedHuman,
+        humanAssigned: true,
+        dispatchAck: null,
+        computeLease: null,
+        pendingAsync: false,
+        injectedContext: {
+          handbookCount: memoryCtx.handbookEntries.length,
+          memoryCount: memoryCtx.employeeMemories.length
+        },
+        runtimeResult: null
+      };
+    }
+
+    // AI ASSIGNEE PATH: allocate workstation compute & invoke pluggable BotRuntimeAdapter
+    const adapterName = company.runtime_adapter as RuntimeAdapterName;
+
     let wsRes = await pool.query(
       `SELECT * FROM workstation_instances
        WHERE company_id = $1 AND (
@@ -441,7 +506,6 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     }
     const wsInstance = wsRes.rows[0];
 
-    // Allocate ephemeral compute lease for this work order
     const lease = await provider.allocateCompute({
       companyId: company.id,
       instanceRef: wsInstance.instance_ref,
@@ -456,15 +520,6 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       [company.id, lease.leaseId, wsInstance.id, assignee.id, wo.id, lease.cpuCores, lease.memoryMb]
     );
 
-    // Assemble two-layer memory context (Department-scoped Company Handbook + Employee Memories)
-    const memoryCtx = await assembleDispatchContext(actor.companyId, assignee.id, assignee.department_code);
-    const handbookLines = memoryCtx.handbookEntries.map((h) => `[${h.auto_captured ? '打回沉淀' : '手册'}:${h.scope_tag}] ${h.title}: ${h.content}`);
-    const memoryLines = memoryCtx.employeeMemories.map((m) => `[${m.memory_type}] ${m.summary} ${m.lesson}`);
-
-    // Initialize / reset the 4 sequential quality gates for this execution attempt
-    await ensureWorkOrderGates(actor.companyId, wo.id, Number(wo.reject_count) > 0);
-
-    // Dispatch to pluggable BotRuntimeAdapter (OpenMausBot or OpenMA)
     const runtimeAdapter = deps.runtimeRegistry.get(adapterName);
     const dispatchAck = await runtimeAdapter.dispatchTask({
       idempotencyKey: `${wo.idempotency_key}:attempt:${Number(wo.reject_count) + 1}`,
@@ -501,7 +556,7 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
            started_at = COALESCE(started_at, NOW()),
            last_heartbeat_at = NOW(),
            updated_at = NOW()
-       WHERE id = $1
+       WHERE id = $1 AND company_id = $10
        RETURNING *`,
       [
         wo.id,
@@ -512,11 +567,12 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
         adapterName,
         dispatchAck.taskRef,
         lease.leaseId,
-        JSON.stringify(memoryCtx.handbookEntries.map((h) => h.id))
+        JSON.stringify(memoryCtx.handbookEntries.map((h) => h.id)),
+        actor.companyId
       ]
     );
 
-    await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, 'in_progress', assignee.id);
+    await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, 'in_progress', assignee.id, wo.project_id);
     await appendLedgerEvent({
       companyId: actor.companyId,
       eventType: 'work_order.dispatched',
@@ -536,7 +592,6 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       }
     });
 
-    // Optionally collect immediate execution result from runtime adapter; never write fake placeholder text!
     let runtimeResult = null;
     let pendingAsync = false;
     if (body.autoExecute) {
@@ -575,7 +630,6 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       } catch (err) {
         if (err instanceof TaskStillRunningError) {
           pendingAsync = true;
-          // Leave result_summary clean so background reconciler fills real output & real usage once finished!
         } else {
           throw err;
         }
@@ -598,7 +652,7 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
   // 4. Submit evidence (required before entering review)
   app.post('/api/work-orders/:id/evidence', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const body = z.object({
       evidenceType: z.enum(['test_output', 'file', 'link', 'data_source']),
       title: z.string().min(2),
@@ -609,7 +663,9 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     const woRes = await pool.query(`SELECT * FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
     if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
     const wo = woRes.rows[0];
-    // Reviewer only inspects, never modifies or submits deliverable evidence on behalf of worker!
+    if (wo.status === 'delivered') {
+      return reply.code(400).send({ error: 'terminal_state_locked', message: '已交付工单为终态，禁止追加修改证据' });
+    }
     if (actor.employeeId && wo.reviewer_id && actor.employeeId === wo.reviewer_id) {
       return reply.code(403).send({
         error: 'reviewer_read_only',
@@ -634,77 +690,67 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     return reply.code(201).send({ evidence: ev.rows[0] });
   });
 
-  // 5. Submit for review (STRICT GATE: must have >=1 evidence AND distinct reviewer)
+  // 5. Submit for review (STRICT GATE: >=1 evidence, distinct reviewer, ALL 4 quality gates PASSED, non-terminal)
   app.post('/api/work-orders/:id/submit-review', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
-    const woRes = await pool.query(`SELECT * FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
-    if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
-    const wo = woRes.rows[0];
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
 
-    const evCount = await pool.query(`SELECT count(*)::int AS c FROM work_order_evidences WHERE work_order_id = $1`, [id]);
-    if ((evCount.rows[0].c as number) < 1) {
+    const result = await withTx(async (client) => {
+      const woRes = await client.query(
+        `SELECT * FROM work_orders WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+        [id, actor.companyId]
+      );
+      if (!woRes.rowCount) {
+        return { error: { status: 404, code: 'work_order_not_found', message: '工单不存在或不属于当前公司' } };
+      }
+      const wo = woRes.rows[0];
+      const check = await verifyReadyForReview(actor.companyId, wo, client);
+      if (!check.ok) {
+        await appendLedgerEvent({
+          companyId: actor.companyId,
+          eventType:
+            check.code === 'evidence_required'
+              ? 'work_order.review_gate_blocked_no_evidence'
+              : 'work_order.review_gate_blocked_quality_gate',
+          actorId: actor.employeeId || wo.assignee_id,
+          entityType: 'work_order',
+          entityId: id,
+          payload: { code: wo.code, reason: check.code }
+        }, client);
+        return { error: { status: 400, code: check.code, message: check.message, gate: check.gate } };
+      }
+
+      const updated = await transitionWorkOrder(client, {
+        companyId: actor.companyId,
+        workOrderId: id,
+        toStatus: 'in_review',
+        ownerId: wo.reviewer_id
+      });
       await appendLedgerEvent({
         companyId: actor.companyId,
-        eventType: 'work_order.review_gate_blocked_no_evidence',
-        actorId: actor.employeeId || wo.assignee_id,
+        eventType: 'work_order.submitted_for_review',
+        actorId: wo.reviewer_id,
         entityType: 'work_order',
         entityId: id,
-        payload: { code: wo.code }
-      });
-      return reply.code(400).send({
-        error: 'evidence_required',
-        message: '完成必须附证据（测试输出、文件、链接或数据出处），无证据禁止进入检查'
-      });
-    }
-    if (!wo.reviewer_id || wo.reviewer_id === wo.assignee_id) {
-      return reply.code(400).send({
-        error: 'distinct_reviewer_required',
-        message: '必须指定与施工者不同岗位的检查者'
-      });
-    }
-
-    const gatesRes = await pool.query(
-      `SELECT gate_order, gate_key, label, status, summary FROM work_order_gates WHERE work_order_id = $1 ORDER BY gate_order ASC`,
-      [id]
-    );
-    const blockedGate = gatesRes.rows.find((g) => g.status === 'blocked');
-    if (blockedGate) {
-      await appendLedgerEvent({
-        companyId: actor.companyId,
-        eventType: 'work_order.review_gate_blocked_quality_gate',
-        actorId: actor.employeeId || wo.assignee_id,
-        entityType: 'work_order',
-        entityId: id,
-        payload: { code: wo.code, gateKey: blockedGate.gate_key, summary: blockedGate.summary }
-      });
-      return reply.code(400).send({
-        error: 'quality_gate_blocked',
-        message: `质量闸门「${blockedGate.label}」未通过（${blockedGate.summary || '已阻断'}），修复重跑通过前禁止提交检查`,
-        gate: blockedGate
-      });
-    }
-
-    const updated = await pool.query(
-      `UPDATE work_orders SET status = 'in_review', last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING *`,
-      [id]
-    );
-    await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, 'in_review', wo.reviewer_id);
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: 'work_order.submitted_for_review',
-      actorId: wo.reviewer_id,
-      entityType: 'work_order',
-      entityId: id,
-      payload: { code: wo.code, evidenceCount: evCount.rows[0].c }
+        payload: { code: wo.code, evidenceCount: check.evidenceCount }
+      }, client);
+      return { workOrder: updated };
     });
-    return { workOrder: updated.rows[0] };
+
+    if ('error' in result && result.error) {
+      return reply.code(result.error.status).send({
+        error: result.error.code,
+        message: result.error.message,
+        ...(result.error.gate ? { gate: result.error.gate } : {})
+      });
+    }
+    return { workOrder: result.workOrder };
   });
 
-  // 6. Review decision: approve -> deliver + store deliverable + release lock + reclaim compute; reject -> auto-capture to handbook & memory!
+  // 6. Review decision: strictly requires assigned reviewer OR boss (never ordinary unauthorized worker!)
   app.post('/api/work-orders/:id/review', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const body = z.object({
       decision: z.enum(['approved', 'rejected']),
       comments: z.string().min(2),
@@ -719,10 +765,16 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
     const wo = woRes.rows[0];
     if (wo.status !== 'in_review') {
-      return reply.code(400).send({ error: 'not_in_review', message: `工单当前状态为「${wo.status}」，只有处于检查中的工单才可验收` });
+      return reply.code(400).send({
+        error: 'not_in_review',
+        message: `工单当前状态为「${formatWorkOrderStatus(wo.status)}」，只有处于检查中的工单才可验收`
+      });
     }
 
     const reviewerId = actor.employeeId || wo.reviewer_id;
+    if (!reviewerId) {
+      return reply.code(403).send({ error: 'unauthorized_reviewer', message: '缺少有效检查员身份' });
+    }
     if (reviewerId === wo.assignee_id) {
       return reply.code(403).send({
         error: 'self_review_forbidden',
@@ -730,11 +782,42 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       });
     }
 
+    // Strict reviewer authorization: must be the designated reviewer, OR boss (distinct from assignee)
+    const isDesignatedReviewer = Boolean(wo.reviewer_id && actor.employeeId === wo.reviewer_id);
+    const isBossOverride = actor.roleType === 'boss';
+    const isUnassignedReviewerRole = !wo.reviewer_id && actor.roleType === 'reviewer';
+    if (!isDesignatedReviewer && !isBossOverride && !isUnassignedReviewerRole) {
+      return reply.code(403).send({
+        error: 'unauthorized_reviewer',
+        message: '仅该工单指定的异岗检查员或总监有权验收，其他岗位不得越权签收'
+      });
+    }
+
+    if (wo.assignee_id) {
+      const assigneeRes = await pool.query(`SELECT title FROM employees WHERE id = $1`, [wo.assignee_id]);
+      if (assigneeRes.rowCount && assigneeRes.rows[0].title === actor.title && !isBossOverride) {
+        return reply.code(403).send({
+          error: 'same_position_review_forbidden',
+          message: '检查员与施工者岗位头衔相同，违反异岗验收原则'
+        });
+      }
+    }
+
     if (body.decision === 'rejected' && !body.rejectionReason.trim()) {
       return reply.code(400).send({ error: 'rejection_reason_required', message: '打回工单必须填写明确的打回原因以便沉淀进公司手册' });
     }
 
     const outcome = await withTx(async (client) => {
+      // Lock work order row inside transaction to prevent concurrent double-reviews
+      const lockedWoRes = await client.query(
+        `SELECT * FROM work_orders WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+        [id, actor.companyId]
+      );
+      const lockedWo = lockedWoRes.rows[0];
+      if (!lockedWo || lockedWo.status !== 'in_review') {
+        throw Object.assign(new Error('工单状态已变化，请刷新后重试'), { statusCode: 400, code: 'not_in_review' });
+      }
+
       if (body.decision === 'approved') {
         const rev = await client.query(
           `INSERT INTO work_order_reviews (company_id, work_order_id, reviewer_id, decision, comments)
@@ -744,16 +827,14 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
         const updated = await client.query(
           `UPDATE work_orders
            SET status = 'delivered', completed_at = NOW(), last_heartbeat_at = NOW(), updated_at = NOW()
-           WHERE id = $1 RETURNING *`,
-          [wo.id]
+           WHERE id = $1 AND company_id = $2 RETURNING *`,
+          [wo.id, actor.companyId]
         );
-        // Save into Deliverables Vault with version & review stamp
         const verRes = await client.query(
           `SELECT COALESCE(MAX(version), 0)::int + 1 AS next_ver FROM deliverables WHERE company_id = $1 AND work_order_id = $2`,
           [actor.companyId, wo.id]
         );
         const storageUri = body.deliverableUri || `deliverables://${actor.companyId}/${wo.code}/v${verRes.rows[0].next_ver}.md`;
-        // Guard against ever archiving a stale timeout placeholder into Deliverables Vault!
         let contentPreview = wo.result_summary || '';
         if (isPlaceholderSummary(contentPreview)) {
           const evLatest = await client.query(
@@ -780,7 +861,6 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
             reviewerId
           ]
         );
-        // Record employee work_done memory
         if (wo.assignee_id) {
           await client.query(
             `INSERT INTO employee_memories (company_id, employee_id, memory_type, work_order_id, summary, lesson)
@@ -794,16 +874,15 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
             ]
           );
         }
-        // Release active resource locks for this work order
         await client.query(
-          `UPDATE resource_locks SET status = 'released', released_at = NOW() WHERE work_order_id = $1 AND status = 'active'`,
-          [wo.id]
+          `UPDATE resource_locks SET status = 'released', released_at = NOW() WHERE work_order_id = $1 AND company_id = $2 AND status = 'active'`,
+          [wo.id, actor.companyId]
         );
-        // Reclaim ephemeral compute allocation
         await client.query(
-          `UPDATE compute_allocations SET status = 'reclaimed', reclaimed_at = NOW() WHERE work_order_id = $1 AND status = 'allocated'`,
-          [wo.id]
+          `UPDATE compute_allocations SET status = 'reclaimed', reclaimed_at = NOW() WHERE work_order_id = $1 AND company_id = $2 AND status = 'allocated'`,
+          [wo.id, actor.companyId]
         );
+        await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, 'delivered', wo.assignee_id, wo.project_id, client);
         await appendLedgerEvent({
           companyId: actor.companyId,
           eventType: 'work_order.delivered',
@@ -814,7 +893,6 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
         }, client);
         return { workOrder: updated.rows[0], review: rev.rows[0], deliverable: deliv.rows[0], handbookEntry: null };
       } else {
-        // REJECTED: auto-capture rejection reason into department-scoped Company Handbook AND Employee Memory!
         let scopeTag = body.handbookScopeTag || 'global';
         if (!body.handbookScopeTag && wo.assignee_id) {
           const dRes = await client.query(
@@ -859,9 +937,10 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
         const updated = await client.query(
           `UPDATE work_orders
            SET status = 'rejected', reject_count = reject_count + 1, last_heartbeat_at = NOW(), updated_at = NOW()
-           WHERE id = $1 RETURNING *`,
-          [wo.id]
+           WHERE id = $1 AND company_id = $2 RETURNING *`,
+          [wo.id, actor.companyId]
         );
+        await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, 'rejected', wo.assignee_id, wo.project_id, client);
         await appendLedgerEvent({
           companyId: actor.companyId,
           eventType: 'work_order.rejected_handbook_captured',
@@ -884,31 +963,24 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       await deps.workstationRegistry.get(pName).reclaimCompute(wo.compute_lease_id).catch(() => undefined);
     }
 
-    await syncWorkItemForOrder(
-      actor.companyId,
-      wo.id,
-      wo.title,
-      body.decision === 'approved' ? 'delivered' : 'rejected',
-      wo.assignee_id
-    );
-
     return outcome;
   });
 
   // 7. Sequential Four Quality Gates (单元测试 -> Lint -> 类型检查 -> Diff审查)
   app.get('/api/work-orders/:id/gates', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const woRes = await pool.query(`SELECT id FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
     if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
     await ensureWorkOrderGates(actor.companyId, id, false);
-    const res = await pool.query(`SELECT * FROM work_order_gates WHERE work_order_id = $1 ORDER BY gate_order ASC`, [id]);
+    const res = await pool.query(`SELECT * FROM work_order_gates WHERE work_order_id = $1 AND company_id = $2 ORDER BY gate_order ASC`, [id, actor.companyId]);
     return { gates: res.rows };
   });
 
   app.patch('/api/work-orders/:id/gates/:gateKey', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id, gateKey } = req.params as { id: string; gateKey: QualityGateKey };
+    const { id: rawId, gateKey } = req.params as { id: string; gateKey: QualityGateKey };
+    const id = assertUuidParam(rawId, '工单 ID');
     const body = z.object({
       status: z.enum(['pending', 'running', 'passed', 'blocked']),
       summary: z.string().optional().default(''),
@@ -916,45 +988,85 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     }).parse(req.body);
 
     const def = QUALITY_GATE_DEFS.find((g) => g.key === gateKey);
-    if (!def) return reply.code(400).send({ error: 'invalid_gate_key' });
-    const woRes = await pool.query(`SELECT id, code FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
+    if (!def) return reply.code(400).send({ error: 'invalid_gate_key', message: '无效的质量闸门标识' });
+    const woRes = await pool.query(`SELECT id, code, status, assignee_id FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
     if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
+    const wo = woRes.rows[0];
+    if (wo.status === 'delivered') {
+      return reply.code(400).send({ error: 'terminal_state_locked', message: '已交付工单为终态，禁止篡改历史闸门状态' });
+    }
 
-    await ensureWorkOrderGates(actor.companyId, id, false);
-    if (body.status === 'passed' && def.order > 1) {
-      const prev = await pool.query(
-        `SELECT label, status FROM work_order_gates WHERE work_order_id = $1 AND gate_order < $2 AND status <> 'passed' ORDER BY gate_order ASC LIMIT 1`,
-        [id, def.order]
-      );
-      if (prev.rowCount) {
-        return reply.code(400).send({
-          error: 'previous_gate_not_passed',
-          message: `必须先通过前置闸门「${prev.rows[0].label}」（当前：${prev.rows[0].status}），严禁跳闸放行`
+    // Forbid worker / assignee from manually marking gates as passed!
+    if (body.status === 'passed') {
+      const isSelfAssignee = Boolean(actor.employeeId && wo.assignee_id && actor.employeeId === wo.assignee_id);
+      if (isSelfAssignee || actor.roleType === 'worker') {
+        return reply.code(403).send({
+          error: 'worker_gate_override_forbidden',
+          message: '施工者无权手工勾过质量闸门，请运行自动闸门检查或由异岗检查官核验'
         });
       }
     }
 
-    const updated = await pool.query(
-      `UPDATE work_order_gates
-       SET status = $3, summary = $4, output_excerpt = $5, checked_by = $6, checked_at = NOW()
-       WHERE work_order_id = $1 AND gate_key = $2
-       RETURNING *`,
-      [id, gateKey, body.status, body.summary, body.outputExcerpt, actor.employeeId || null]
-    );
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: body.status === 'blocked' ? 'work_order.gate_blocked' : 'work_order.gate_updated',
-      actorId: actor.employeeId || null,
-      entityType: 'work_order',
-      entityId: id,
-      payload: { code: woRes.rows[0].code, gateKey, label: def.label, status: body.status, summary: body.summary }
+    const updatedGate = await withTx(async (client) => {
+      await ensureWorkOrderGates(actor.companyId, id, false, client);
+      if (body.status === 'passed' && def.order > 1) {
+        const prev = await client.query(
+          `SELECT label, status FROM work_order_gates
+           WHERE work_order_id = $1 AND company_id = $2 AND gate_order < $3 AND status <> 'passed'
+           ORDER BY gate_order ASC LIMIT 1`,
+          [id, actor.companyId, def.order]
+        );
+        if (prev.rowCount) {
+          throw Object.assign(
+            new Error(`必须先通过前置闸门「${prev.rows[0].label}」，严禁跳闸放行`),
+            { statusCode: 400, code: 'previous_gate_not_passed' }
+          );
+        }
+      }
+
+      const updated = await client.query(
+        `UPDATE work_order_gates
+         SET status = $3, summary = $4, output_excerpt = $5, checked_by = $6, checked_at = NOW()
+         WHERE work_order_id = $1 AND company_id = $7 AND gate_key = $2
+         RETURNING *`,
+        [id, gateKey, body.status, body.summary, body.outputExcerpt, actor.employeeId || null, actor.companyId]
+      );
+
+      // Cascade reset downstream gates whenever an earlier gate is marked blocked or pending!
+      if (body.status === 'blocked' || body.status === 'pending') {
+        await client.query(
+          `UPDATE work_order_gates
+           SET status = 'pending',
+               summary = '前置闸门变动，需重新核验',
+               checked_by = NULL,
+               checked_at = NULL
+           WHERE work_order_id = $1 AND company_id = $2 AND gate_order > $3`,
+          [id, actor.companyId, def.order]
+        );
+      }
+
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: body.status === 'blocked' ? 'work_order.gate_blocked' : 'work_order.gate_updated',
+        actorId: actor.employeeId || null,
+        entityType: 'work_order',
+        entityId: id,
+        payload: { code: wo.code, gateKey, label: def.label, status: body.status, summary: body.summary }
+      }, client);
+
+      return updated.rows[0];
     });
-    return { gate: updated.rows[0] };
+
+    const allGates = await pool.query(
+      `SELECT * FROM work_order_gates WHERE work_order_id = $1 AND company_id = $2 ORDER BY gate_order ASC`,
+      [id, actor.companyId]
+    );
+    return { gate: updatedGate, gates: allGates.rows };
   });
 
   app.post('/api/work-orders/:id/gates/run', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '工单 ID');
     const body = z.object({
       overrides: z.record(z.object({
         passed: z.boolean(),
@@ -967,11 +1079,23 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     const woRes = await pool.query(`SELECT * FROM work_orders WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
     if (!woRes.rowCount) return reply.code(404).send({ error: 'work_order_not_found' });
     const wo = woRes.rows[0];
+    if (wo.status === 'delivered') {
+      return reply.code(400).send({ error: 'terminal_state_locked', message: '已交付工单为终态，禁止重跑闸门' });
+    }
+
+    const isSelfWorker = actor.roleType === 'worker' || (Boolean(actor.employeeId) && actor.employeeId === wo.assignee_id);
+    if (isSelfWorker && Object.values(body.overrides).some((ov) => ov.passed === true)) {
+      return reply.code(403).send({
+        error: 'worker_gate_override_forbidden',
+        message: '施工者无权通过手动覆盖参数强行放行质量闸门'
+      });
+    }
+
     await ensureWorkOrderGates(actor.companyId, id, true);
 
     const evRes = await pool.query(
-      `SELECT evidence_type, title, content_excerpt FROM work_order_evidences WHERE work_order_id = $1 ORDER BY created_at DESC`,
-      [id]
+      `SELECT evidence_type, title, content_excerpt FROM work_order_evidences WHERE work_order_id = $1 AND company_id = $2 ORDER BY created_at DESC`,
+      [id, actor.companyId]
     );
     const allEvText = evRes.rows.map((e) => `${e.title}\n${e.content_excerpt}`).join('\n');
 
@@ -981,8 +1105,8 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     for (const def of QUALITY_GATE_DEFS) {
       if (shortCircuited) {
         const skipped = await pool.query(
-          `UPDATE work_order_gates SET status = 'pending', summary = '前序闸门已阻断，本闸短路跳过', checked_at = NULL WHERE work_order_id = $1 AND gate_key = $2 RETURNING *`,
-          [id, def.key]
+          `UPDATE work_order_gates SET status = 'pending', summary = '前序闸门已阻断，本闸短路跳过', checked_at = NULL WHERE work_order_id = $1 AND company_id = $3 AND gate_key = $2 RETURNING *`,
+          [id, def.key, actor.companyId]
         );
         results.push(skipped.rows[0]);
         continue;
@@ -1009,9 +1133,12 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
         summary = passed ? '无 TypeScript 类型报错标记' : '检出 TS 类型报错标记';
       } else if (def.key === 'diff_review') {
         if (body.useModelDiffReview && wo.reviewer_id) {
-          const revEmp = await pool.query(`SELECT id, department_id, model_profile, fallback_models FROM employees WHERE id = $1`, [wo.reviewer_id]);
+          const revEmp = await pool.query(
+            `SELECT id, department_id, is_human, model_profile, fallback_models FROM employees WHERE id = $1 AND company_id = $2`,
+            [wo.reviewer_id, actor.companyId]
+          );
           const re = revEmp.rows[0];
-          if (re) {
+          if (re && !re.is_human) {
             try {
               const gw = await invokeModelGateway({
                 companyId: actor.companyId,
@@ -1024,16 +1151,30 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
               });
               const cleaned = gw.outputText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
               const parsed = JSON.parse(cleaned) as { passed?: boolean; summary?: string };
-              passed = Boolean(parsed.passed);
-              summary = parsed.summary || (passed ? '独立审查模型通过' : '独立审查模型驳回');
+              if (typeof parsed.passed !== 'boolean') {
+                passed = false;
+                summary = '模型审查响应缺少明确的 passed 布尔结论，已阻断待人工异岗检查官核验';
+              } else {
+                passed = parsed.passed;
+                summary = parsed.summary || (passed ? '独立审查模型通过' : '独立审查模型驳回');
+              }
               excerpt = `model=${gw.modelActual}`;
             } catch {
-              passed = evRes.rows.length > 0;
-              summary = '模型审查响应解析异常，转人工异岗检查官确认';
+              // Fail-closed: NEVER mark passed when model review fails or returns non-JSON!
+              passed = false;
+              summary = '模型审查响应解析异常，闸门已阻断，请人工异岗检查官确认或重跑';
             }
+          } else {
+            passed = false;
+            summary = '检查员为真人岗位或不可用，需由人工异岗检查官核验';
           }
         } else {
-          passed = Boolean(wo.reviewer_id && wo.reviewer_id !== wo.assignee_id && evRes.rows.length > 0 && !isPlaceholderSummary(wo.result_summary || allEvText));
+          passed = Boolean(
+            wo.reviewer_id &&
+            wo.reviewer_id !== wo.assignee_id &&
+            evRes.rows.length > 0 &&
+            !isPlaceholderSummary(wo.result_summary || allEvText)
+          );
           summary = passed ? '异岗检查员已就绪且交付正文完整（待最终复核签收）' : '缺少异岗检查员或正式交付正文';
         }
       }
@@ -1041,9 +1182,9 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       const upd = await pool.query(
         `UPDATE work_order_gates
          SET status = $3, summary = $4, output_excerpt = $5, checked_by = $6, checked_at = NOW()
-         WHERE work_order_id = $1 AND gate_key = $2
+         WHERE work_order_id = $1 AND company_id = $7 AND gate_key = $2
          RETURNING *`,
-        [id, def.key, passed ? 'passed' : 'blocked', summary, excerpt, wo.reviewer_id || actor.employeeId || null]
+        [id, def.key, passed ? 'passed' : 'blocked', summary, excerpt, wo.reviewer_id || actor.employeeId || null, actor.companyId]
       );
       results.push(upd.rows[0]);
       if (!passed) shortCircuited = true;

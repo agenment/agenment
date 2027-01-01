@@ -92,6 +92,18 @@ export async function checkEmployeeBudget(companyId: string, employeeId: string)
 }
 
 export async function invokeModelGateway(input: GatewayInvokeInput): Promise<GatewayInvokeResult> {
+  // Never invoke AI model gateway or charge AI cost for a human position!
+  const empCheck = await pool.query(
+    `SELECT is_human, model_profile FROM employees WHERE id = $1 AND company_id = $2`,
+    [input.employeeId, input.companyId]
+  );
+  if (empCheck.rowCount && (empCheck.rows[0].is_human || empCheck.rows[0].model_profile === 'human/director' || input.modelProfile === 'human/director')) {
+    throw Object.assign(new Error('真人岗位不触发 AI 模型网关调用与计费'), {
+      statusCode: 400,
+      code: 'human_employee_no_ai_gateway'
+    });
+  }
+
   const budget = await checkEmployeeBudget(input.companyId, input.employeeId);
   if (!budget.allowed) {
     await pool.query(
@@ -299,6 +311,13 @@ async function recordAndReturn(
     ]
   );
 
+  if (input.workOrderId) {
+    await pool.query(
+      `UPDATE work_orders SET cost_usd = cost_usd + $2, updated_at = NOW() WHERE id = $1 AND company_id = $3`,
+      [input.workOrderId, result.costUsd, input.companyId]
+    );
+  }
+
   if (result.fallbackUsed) {
     await appendLedgerEvent({
       companyId: input.companyId,
@@ -330,14 +349,29 @@ export async function registerModelGatewayRoutes(app: FastifyInstance): Promise<
     const body = schema.parse(req.body);
     const targetEmpId = body.employeeId || actor.employeeId;
     const empRes = await pool.query(
-      `SELECT id, department_id, model_profile, fallback_models
-       FROM employees WHERE id = $1 AND company_id = $2`,
+      `SELECT id, department_id, is_human, model_profile, fallback_models
+       FROM employees WHERE id = $1 AND company_id = $2 AND active = TRUE`,
       [targetEmpId, actor.companyId]
     );
     if (!empRes.rowCount) {
       return reply.code(404).send({ error: 'employee_not_found' });
     }
     const emp = empRes.rows[0];
+    if (emp.is_human || emp.model_profile === 'human/director') {
+      return reply.code(400).send({
+        error: 'human_employee_no_ai_gateway',
+        message: '真人岗位不触发 AI 模型网关调用，请选择 AI 员工进行模型调用或回退测试'
+      });
+    }
+    if (body.workOrderId) {
+      const woCheck = await pool.query(
+        `SELECT id FROM work_orders WHERE id = $1 AND company_id = $2 LIMIT 1`,
+        [body.workOrderId, actor.companyId]
+      );
+      if (!woCheck.rowCount) {
+        return reply.code(404).send({ error: 'work_order_not_found', message: '关联工单不属于当前公司或不存在' });
+      }
+    }
     const result = await invokeModelGateway({
       companyId: actor.companyId,
       employeeId: emp.id,

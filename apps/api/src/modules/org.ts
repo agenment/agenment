@@ -10,6 +10,11 @@ import {
 import { pool, withTx } from '../db/pool.js';
 import { hasScopeAccess, hasToolAccess, requireRoles, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import {
+  assertEmployeeInCompany,
+  assertUuidParam,
+  assertWorkflowInCompany
+} from '../lib/tenant.js';
 
 export interface ScheduleConflict {
   employeeId: string;
@@ -141,8 +146,13 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
               m.title AS manager_title,
               COALESCE((
                 SELECT SUM(c.cost_usd)::float FROM cost_records c
-                WHERE c.employee_id = e.id AND c.created_at >= date_trunc('month', NOW())
+                WHERE c.employee_id = e.id AND c.company_id = e.company_id
+                  AND c.created_at >= date_trunc('month', NOW())
               ), 0) AS month_spent_usd,
+              COALESCE((
+                SELECT SUM(c.cost_usd)::float FROM cost_records c
+                WHERE c.employee_id = e.id AND c.company_id = e.company_id
+              ), 0) AS total_spent_usd,
               (SELECT count(*)::int FROM work_orders w WHERE w.assignee_id = e.id AND w.status = 'delivered') AS delivered_count,
               (SELECT count(*)::int FROM work_orders w WHERE w.assignee_id = e.id AND w.reject_count > 0) AS rejected_order_count
        FROM employees e
@@ -152,7 +162,6 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
        ORDER BY d.floor_no DESC, e.code ASC`,
       [actor.companyId]
     );
-    // Ensure zero secret values ever leak in employee profile responses
     return { employees: res.rows };
   });
 
@@ -167,8 +176,8 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       roleType: z.enum(['boss', 'manager', 'worker', 'reviewer']),
       isHuman: z.boolean().optional().default(false),
       managerId: z.string().uuid().nullable().optional(),
-      modelProfile: z.string().optional().default('anthropic/claude-3.7-sonnet'),
-      fallbackModels: z.array(z.string()).optional().default(['openai/gpt-4.1']),
+      modelProfile: z.string().optional().default('group/moa'),
+      fallbackModels: z.array(z.string()).optional().default(['codex/gpt-6.2-sol', 'zhipu/glm-5.4']),
       allowedTools: z.array(z.string()).optional().default(['deliverable_upload']),
       allowedDocScopes: z.array(z.string()).optional().default(['company_handbook']),
       monthlyBudgetUsd: z.number().positive().optional().default(200),
@@ -187,6 +196,9 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     if (!deptRes.rowCount) {
       return reply.code(404).send({ error: 'department_not_found', message: '所选部门不属于当前公司或不存在' });
     }
+    if (body.managerId) {
+      await assertEmployeeInCompany(actor.companyId, body.managerId, { label: '汇报主管' });
+    }
     const dept = deptRes.rows[0];
     const deptFloorNo = Number(dept.floor_no);
 
@@ -204,6 +216,8 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       resolvedDeskSlot = formatDeskSlot(deptFloorNo, Number(dept.headcount || 0));
     }
     const groupLabel = formatDepartmentGroupLabel(deptFloorNo, String(dept.name));
+    const resolvedModelProfile = body.isHuman ? 'human/director' : body.modelProfile;
+    const resolvedFallbacks = body.isHuman ? [] : body.fallbackModels;
 
     const res = await pool.query(
       `INSERT INTO employees (
@@ -214,7 +228,7 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
        RETURNING *`,
       [
         actor.companyId, body.departmentId, body.code, body.name, body.title, body.roleType, body.isHuman,
-        body.managerId ?? null, body.modelProfile, JSON.stringify(body.fallbackModels),
+        body.managerId ?? null, resolvedModelProfile, JSON.stringify(resolvedFallbacks),
         JSON.stringify(body.allowedTools), JSON.stringify(body.allowedDocScopes),
         body.monthlyBudgetUsd, body.sensitiveIsolated, resolvedDeskSlot, body.systemPrompt, groupLabel
       ]
@@ -227,23 +241,39 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       entityId: res.rows[0].id,
       payload: { code: body.code, name: body.name, title: body.title, isHuman: body.isHuman, deskSlot: resolvedDeskSlot }
     });
+    await appendLedgerEvent({
+      companyId: actor.companyId,
+      eventType: 'employee.heartbeat',
+      actorId: res.rows[0].id,
+      entityType: 'employee',
+      entityId: res.rows[0].id,
+      payload: { source: 'employee_onboarded', status: 'online' }
+    });
     return reply.code(201).send({ employee: res.rows[0] });
   });
 
   app.patch('/api/employees/:id', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '员工 ID');
     const body = z.object({
-      title: z.string().optional(),
-      modelProfile: z.string().optional(),
+      title: z.string().min(1).max(80).optional(),
+      modelProfile: z.string().min(1).optional(),
       fallbackModels: z.array(z.string()).optional(),
       allowedTools: z.array(z.string()).optional(),
       allowedDocScopes: z.array(z.string()).optional(),
       monthlyBudgetUsd: z.number().positive().optional(),
       sensitiveIsolated: z.boolean().optional(),
-      systemPrompt: z.string().optional()
+      systemPrompt: z.string().optional(),
+      managerId: z.string().uuid().nullable().optional()
     }).parse(req.body);
+
+    if (body.managerId) {
+      if (body.managerId === id) {
+        return reply.code(400).send({ error: 'invalid_manager', message: '员工不能将自己设为汇报主管' });
+      }
+      await assertEmployeeInCompany(actor.companyId, body.managerId, { label: '汇报主管' });
+    }
 
     const res = await pool.query(
       `UPDATE employees
@@ -255,8 +285,9 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
            monthly_budget_usd = COALESCE($8, monthly_budget_usd),
            sensitive_isolated = COALESCE($9, sensitive_isolated),
            system_prompt = COALESCE($10, system_prompt),
+           manager_id = CASE WHEN $11::boolean THEN $12::uuid ELSE manager_id END,
            updated_at = NOW()
-       WHERE id = $1 AND company_id = $2
+       WHERE id = $1 AND company_id = $2 AND active = TRUE
        RETURNING *`,
       [
         id, actor.companyId,
@@ -264,7 +295,9 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
         body.fallbackModels ? JSON.stringify(body.fallbackModels) : null,
         body.allowedTools ? JSON.stringify(body.allowedTools) : null,
         body.allowedDocScopes ? JSON.stringify(body.allowedDocScopes) : null,
-        body.monthlyBudgetUsd ?? null, body.sensitiveIsolated ?? null, body.systemPrompt ?? null
+        body.monthlyBudgetUsd ?? null, body.sensitiveIsolated ?? null, body.systemPrompt ?? null,
+        body.managerId !== undefined,
+        body.managerId ?? null
       ]
     );
     if (!res.rowCount) return reply.code(404).send({ error: 'employee_not_found' });
@@ -279,51 +312,114 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     return { employee: res.rows[0] };
   });
 
-  // Deleting an employee atomically revokes all their granted secrets!
+  // Offboarding an employee verifies tenant ownership FIRST, then atomically reclaims ALL resources:
+  // secret grants, active resource locks, schedules, compute allocations, and project lead assignments!
   app.delete('/api/employees/:id', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss'], reply)) return;
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '员工 ID');
 
     const result = await withTx(async (client) => {
-      const revoked = await client.query(
-        `UPDATE secret_grants SET revoked_at = NOW()
-         WHERE employee_id = $1 AND revoked_at IS NULL
-         RETURNING id, secret_id`,
-        [id]
-      );
+      // 1. Verify employee belongs to actor.companyId and deactivate FIRST before touching any child resource!
       const emp = await client.query(
         `UPDATE employees SET active = FALSE, updated_at = NOW()
-         WHERE id = $1 AND company_id = $2
+         WHERE id = $1 AND company_id = $2 AND active = TRUE
          RETURNING id, code, name, title`,
         [id, actor.companyId]
       );
       if (!emp.rowCount) return null;
+
+      // 2. Revoke secret grants scoped strictly to this company's secrets
+      const revoked = await client.query(
+        `UPDATE secret_grants g
+         SET revoked_at = NOW()
+         FROM secrets s
+         WHERE g.secret_id = s.id
+           AND s.company_id = $2
+           AND g.employee_id = $1
+           AND g.revoked_at IS NULL
+         RETURNING g.id, g.secret_id`,
+        [id, actor.companyId]
+      );
+
+      // 3. Release active resource locks held by this employee
+      const releasedLocks = await client.query(
+        `UPDATE resource_locks
+         SET status = 'released', released_at = NOW()
+         WHERE company_id = $2 AND holder_employee_id = $1 AND status = 'active'
+         RETURNING id, resource_uri`,
+        [id, actor.companyId]
+      );
+
+      // 4. Disable all enabled schedules for this employee
+      const disabledSchedules = await client.query(
+        `UPDATE schedules
+         SET enabled = FALSE
+         WHERE company_id = $2 AND employee_id = $1 AND enabled = TRUE
+         RETURNING id`,
+        [id, actor.companyId]
+      );
+
+      // 5. Reclaim active compute allocations held by this employee
+      const reclaimedCompute = await client.query(
+        `UPDATE compute_allocations
+         SET status = 'reclaimed', reclaimed_at = NOW()
+         WHERE company_id = $2 AND employee_id = $1 AND status = 'allocated'
+         RETURNING id, lease_id`,
+        [id, actor.companyId]
+      );
+
+      // 6. Clear project lead_employee_id so offboarded staff never remain as ghost project leads
+      const clearedProjects = await client.query(
+        `UPDATE projects
+         SET lead_employee_id = NULL, updated_at = NOW()
+         WHERE company_id = $2 AND lead_employee_id = $1
+         RETURNING id, code, name`,
+        [id, actor.companyId]
+      );
+
+      // 7. Clear reporting line references pointing to this offboarded manager
+      await client.query(
+        `UPDATE employees SET manager_id = NULL, updated_at = NOW()
+         WHERE company_id = $2 AND manager_id = $1`,
+        [id, actor.companyId]
+      );
+
+      const summary = {
+        employee: emp.rows[0],
+        revokedSecretGrants: revoked.rowCount ?? 0,
+        releasedLocks: releasedLocks.rowCount ?? 0,
+        disabledSchedules: disabledSchedules.rowCount ?? 0,
+        reclaimedCompute: reclaimedCompute.rowCount ?? 0,
+        handoverProjects: clearedProjects.rows
+      };
+
       await appendLedgerEvent({
         companyId: actor.companyId,
         eventType: 'employee.offboarded_secrets_revoked',
         actorId: actor.employeeId || null,
         entityType: 'employee',
         entityId: id,
-        payload: { employee: emp.rows[0], revokedSecretGrants: revoked.rowCount }
+        payload: summary
       }, client);
-      return { employee: emp.rows[0], revokedSecretGrants: revoked.rowCount ?? 0 };
+
+      return summary;
     });
 
-    if (!result) return reply.code(404).send({ error: 'employee_not_found' });
+    if (!result) return reply.code(404).send({ error: 'employee_not_found', message: '员工不存在、已停用或不属于当前公司' });
     return result;
   });
 
   // Permission check endpoint for tools and document scopes
   app.post('/api/employees/:id/authorize-check', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '员工 ID');
     const body = z.object({
       tool: z.string().optional(),
       docScope: z.string().optional()
     }).parse(req.body);
     const empRes = await pool.query(
-      `SELECT id, code, name, title, role_type, allowed_tools, allowed_doc_scopes
+      `SELECT id, code, name, title, role_type, is_human, allowed_tools, allowed_doc_scopes
        FROM employees WHERE id = $1 AND company_id = $2 AND active = TRUE`,
       [id, actor.companyId]
     );
@@ -331,11 +427,15 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     const row = empRes.rows[0];
     const targetActor = {
       companyId: actor.companyId,
+      companySlug: actor.companySlug,
       employeeId: row.id,
       code: row.code,
       name: row.name,
       title: row.title,
       roleType: row.role_type,
+      isHuman: Boolean(row.is_human),
+      isSuperAdmin: false,
+      isBootstrapActor: false,
       allowedTools: Array.isArray(row.allowed_tools) ? row.allowed_tools : [],
       allowedDocScopes: Array.isArray(row.allowed_doc_scopes) ? row.allowed_doc_scopes : []
     };
@@ -356,7 +456,8 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // Employee Templates & 1-click clone
-  app.get('/api/templates', async () => {
+  app.get('/api/templates', async (req) => {
+    await resolveContext(req);
     const res = await pool.query(`SELECT * FROM employee_templates ORDER BY created_at DESC`);
     return { templates: res.rows };
   });
@@ -382,8 +483,8 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       title: body.title ?? '专员',
       roleType: body.roleType ?? 'worker',
       systemPrompt: body.systemPrompt ?? '',
-      modelProfile: body.modelProfile ?? 'anthropic/claude-3.7-sonnet',
-      fallbackModels: body.fallbackModels ?? ['openai/gpt-4.1'],
+      modelProfile: body.modelProfile ?? 'group/moa',
+      fallbackModels: body.fallbackModels ?? ['codex/gpt-6.2-sol'],
       skills: body.skills ?? [],
       allowedTools: body.allowedTools ?? ['deliverable_upload'],
       allowedDocScopes: body.allowedDocScopes ?? ['company_handbook'],
@@ -425,7 +526,7 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/templates/:id/clone', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '模板 ID');
     const body = z.object({
       targetCompanyId: z.string().uuid().optional(),
       targetDepartmentId: z.string().uuid(),
@@ -438,6 +539,14 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     if (!tplRes.rowCount) return reply.code(404).send({ error: 'template_not_found' });
     const tpl = tplRes.rows[0];
     const targetCompanyId = body.targetCompanyId ?? actor.companyId;
+
+    // Cross-company clone requires headquarters super-admin permission
+    if (targetCompanyId !== actor.companyId && !actor.isSuperAdmin) {
+      return reply.code(403).send({
+        error: 'cross_company_forbidden',
+        message: '无权跨公司克隆员工到其他虚拟公司，仅总部超级管理员可执行跨公司复制'
+      });
+    }
 
     const deptRes = await pool.query(
       `SELECT id, name, floor_no,
@@ -487,24 +596,32 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     await appendLedgerEvent({
       companyId: targetCompanyId,
       eventType: 'employee.cloned_from_template',
-      actorId: actor.employeeId || null,
+      actorId: targetCompanyId === actor.companyId ? (actor.employeeId || null) : null,
       entityType: 'employee',
       entityId: empRes.rows[0].id,
       payload: { templateId: id, templateName: tpl.name, code: body.code, name: body.name, deskSlot: resolvedDeskSlot }
     });
+    await appendLedgerEvent({
+      companyId: targetCompanyId,
+      eventType: 'employee.heartbeat',
+      actorId: empRes.rows[0].id,
+      entityType: 'employee',
+      entityId: empRes.rows[0].id,
+      payload: { source: 'template_cloned', status: 'online' }
+    });
     return reply.code(201).send({ employee: empRes.rows[0] });
   });
 
-  // Schedules with conflict exposure
+  // Schedules with conflict exposure (only active employees & enabled schedules counted for conflicts)
   app.get('/api/schedules', async (req) => {
     const actor = await resolveContext(req);
     const res = await pool.query(
       `SELECT s.*, e.name AS employee_name, e.code AS employee_code, e.title AS employee_title,
               d.name AS department_name
        FROM schedules s
-       JOIN employees e ON e.id = s.employee_id
+       JOIN employees e ON e.id = s.employee_id AND e.active = TRUE
        JOIN departments d ON d.id = e.department_id
-       WHERE s.company_id = $1
+       WHERE s.company_id = $1 AND s.enabled = TRUE
        ORDER BY s.day_of_week ASC, s.start_minute ASC`,
       [actor.companyId]
     );
@@ -527,13 +644,21 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     if (body.endMinute <= body.startMinute) {
       return reply.code(400).send({ error: 'invalid_time_range', message: '结束时间必须晚于开始时间' });
     }
+    await assertEmployeeInCompany(actor.companyId, body.employeeId, { label: '排班员工' });
+    if (body.workflowId) {
+      await assertWorkflowInCompany(actor.companyId, body.workflowId);
+    }
+
     const created = await pool.query(
       `INSERT INTO schedules (company_id, employee_id, title, cron_expr, day_of_week, start_minute, end_minute, workflow_id)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
       [actor.companyId, body.employeeId, body.title, body.cronExpr, body.dayOfWeek, body.startMinute, body.endMinute, body.workflowId ?? null]
     );
     const all = await pool.query(
-      `SELECT s.*, e.name AS employee_name FROM schedules s JOIN employees e ON e.id = s.employee_id WHERE s.company_id = $1`,
+      `SELECT s.*, e.name AS employee_name
+       FROM schedules s
+       JOIN employees e ON e.id = s.employee_id AND e.active = TRUE
+       WHERE s.company_id = $1 AND s.enabled = TRUE`,
       [actor.companyId]
     );
     const conflicts = detectScheduleConflicts(all.rows).filter(
@@ -542,11 +667,73 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     return reply.code(201).send({ schedule: created.rows[0], conflicts });
   });
 
+  app.patch('/api/schedules/:id', async (req, reply) => {
+    const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const id = assertUuidParam((req.params as { id: string }).id, '排班 ID');
+    const body = z.object({
+      employeeId: z.string().uuid().optional(),
+      title: z.string().min(2).optional(),
+      cronExpr: z.string().min(5).optional(),
+      dayOfWeek: z.number().int().min(0).max(7).optional(),
+      startMinute: z.number().int().min(0).max(1439).optional(),
+      endMinute: z.number().int().min(1).max(1440).optional(),
+      enabled: z.boolean().optional()
+    }).parse(req.body);
+
+    const existing = await pool.query(
+      `SELECT * FROM schedules WHERE id = $1 AND company_id = $2`,
+      [id, actor.companyId]
+    );
+    if (!existing.rowCount) return reply.code(404).send({ error: 'schedule_not_found', message: '排班不存在或不属于当前公司' });
+    const cur = existing.rows[0];
+    const nextStart = body.startMinute ?? Number(cur.start_minute);
+    const nextEnd = body.endMinute ?? Number(cur.end_minute);
+    if (nextEnd <= nextStart) {
+      return reply.code(400).send({ error: 'invalid_time_range', message: '结束时间必须晚于开始时间' });
+    }
+    if (body.employeeId) {
+      await assertEmployeeInCompany(actor.companyId, body.employeeId, { label: '排班员工' });
+    }
+
+    const updated = await pool.query(
+      `UPDATE schedules
+       SET employee_id = COALESCE($3, employee_id),
+           title = COALESCE($4, title),
+           cron_expr = COALESCE($5, cron_expr),
+           day_of_week = COALESCE($6, day_of_week),
+           start_minute = $7,
+           end_minute = $8,
+           enabled = COALESCE($9, enabled)
+       WHERE id = $1 AND company_id = $2
+       RETURNING *`,
+      [
+        id, actor.companyId,
+        body.employeeId ?? null,
+        body.title ?? null,
+        body.cronExpr ?? null,
+        body.dayOfWeek ?? null,
+        nextStart,
+        nextEnd,
+        body.enabled ?? null
+      ]
+    );
+    const all = await pool.query(
+      `SELECT s.*, e.name AS employee_name
+       FROM schedules s
+       JOIN employees e ON e.id = s.employee_id AND e.active = TRUE
+       WHERE s.company_id = $1 AND s.enabled = TRUE`,
+      [actor.companyId]
+    );
+    return { schedule: updated.rows[0], conflicts: detectScheduleConflicts(all.rows) };
+  });
+
   app.delete('/api/schedules/:id', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
-    const { id } = req.params as { id: string };
-    await pool.query(`DELETE FROM schedules WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
+    const id = assertUuidParam((req.params as { id: string }).id, '排班 ID');
+    const del = await pool.query(`DELETE FROM schedules WHERE id = $1 AND company_id = $2 RETURNING id`, [id, actor.companyId]);
+    if (!del.rowCount) return reply.code(404).send({ error: 'schedule_not_found', message: '排班不存在或不属于当前公司' });
     return { ok: true };
   });
 }

@@ -1,14 +1,18 @@
 import type { FastifyInstance } from 'fastify';
-import { resolveFloorSpaceRole, type VisualDeskState } from '@agenment/shared';
+import {
+  formatEscalationReason,
+  resolveFloorSpaceRole,
+  type VisualDeskState
+} from '@agenment/shared';
 import { pool } from '../db/pool.js';
 import { resolveContext } from '../lib/auth.js';
 import { fetchCompanyProjects } from './projects.js';
 
 export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Promise<void> {
-  // Append-only audit ledger search
+  // Append-only audit ledger search (supports optional excludeEventType for hiding high-frequency heartbeats)
   app.get('/api/ledger', async (req) => {
     const actor = await resolveContext(req);
-    const q = (req.query as { eventType?: string; entityType?: string; limit?: string }) || {};
+    const q = (req.query as { eventType?: string; excludeEventType?: string; entityType?: string; limit?: string }) || {};
     const limit = Math.min(200, Math.max(1, Number(q.limit) || 60));
     const params: unknown[] = [actor.companyId];
     let sql = `
@@ -23,6 +27,10 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
       params.push(q.eventType);
       sql += ` AND l.event_type = $${params.length}`;
     }
+    if (q.excludeEventType) {
+      params.push(q.excludeEventType);
+      sql += ` AND l.event_type <> $${params.length}`;
+    }
     if (q.entityType) {
       params.push(q.entityType);
       sql += ` AND l.entity_type = $${params.length}`;
@@ -33,7 +41,6 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
     return { events: res.rows };
   });
 
-  // Export audit ledger as JSON or CSV
   app.get('/api/ledger/export', async (req, reply) => {
     const actor = await resolveContext(req);
     const format = ((req.query as { format?: string })?.format || 'json').toLowerCase();
@@ -64,15 +71,15 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
     return { exportedAt: new Date().toISOString(), count: res.rowCount ?? 0, events: res.rows };
   });
 
-  // 3D Six-Floor Building real-time snapshot: EVERY desk visual state derives strictly from event_ledger!
-  // Stale events beyond stale_threshold_sec turn gray & marked unknown_stale.
+  // 3D Building real-time snapshot:
+  // Unresolved escalations & pending approvals ALWAYS take precedence over stale heartbeats so red/amber alerts are never masked!
   app.get('/api/building/snapshot', async (req) => {
     const actor = await resolveContext(req);
     const companyRes = await pool.query(`SELECT * FROM companies WHERE id = $1`, [actor.companyId]);
     const company = companyRes.rows[0];
     const staleThresholdSec = Number(company?.stale_threshold_sec || 1800);
 
-    const [depts, emps, latestEvents, activeOrders, openEscalations, pendingApprovals, activeMeetings, activeInteractions, projects] = await Promise.all([
+    const [depts, emps, latestEvents, allCompanyOrders, openEscalations, pendingApprovals, activeMeetings, activeInteractions, projects] = await Promise.all([
       pool.query(
         `SELECT id, code, name, floor_no FROM departments WHERE company_id = $1 ORDER BY floor_no DESC`,
         [actor.companyId]
@@ -100,7 +107,7 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
                 w.project_id, p.code AS project_code, p.name AS project_name, p.accent_color AS project_color
          FROM work_orders w
          LEFT JOIN projects p ON p.id = w.project_id
-         WHERE w.company_id = $1 AND w.status IN ('in_progress', 'in_review', 'waiting_approval', 'escalated')`,
+         WHERE w.company_id = $1`,
         [actor.companyId]
       ),
       pool.query(
@@ -132,6 +139,19 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
       fetchCompanyProjects(actor.companyId)
     ]);
 
+    const activeOrders = allCompanyOrders.rows.filter((w) =>
+      ['in_progress', 'in_review', 'waiting_approval', 'escalated'].includes(w.status)
+    );
+
+    const summarizeOrders = (orders: typeof allCompanyOrders.rows) => ({
+      total: orders.length,
+      backlog: orders.filter((w) => ['intake', 'need_clarify', 'dispatched'].includes(w.status)).length,
+      inProgress: orders.filter((w) => w.status === 'in_progress').length,
+      inReview: orders.filter((w) => w.status === 'in_review').length,
+      blocked: orders.filter((w) => ['waiting_approval', 'escalated', 'rejected'].includes(w.status)).length,
+      delivered: orders.filter((w) => w.status === 'delivered').length
+    });
+
     const eventByActor = new Map<string, (typeof latestEvents.rows)[number]>();
     for (const ev of latestEvents.rows) eventByActor.set(ev.actor_id, ev);
 
@@ -143,21 +163,22 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
 
       const empEsc = openEscalations.rows.find((es) => es.employee_id === emp.id);
       const empAppr = pendingApprovals.rows.find((ap) => ap.requester_id === emp.id);
-      const empReview = activeOrders.rows.find((w) => w.status === 'in_review' && w.reviewer_id === emp.id);
-      const empWorking = activeOrders.rows.find((w) => w.status === 'in_progress' && w.assignee_id === emp.id);
+      const empReview = activeOrders.find((w) => w.status === 'in_review' && w.reviewer_id === emp.id);
+      const empWorking = activeOrders.find((w) => w.status === 'in_progress' && w.assignee_id === emp.id);
 
       let visualState: VisualDeskState;
       let statusLabel: string;
 
-      if (isStale) {
-        visualState = 'unknown_stale';
-        statusLabel = lastEv ? `状态未知（已过期 ${Math.round((ageSec ?? 0) / 60)} 分钟）` : '状态未知（无账本事件）';
-      } else if (empEsc) {
+      // Critical blockers (escalations & pending boss approvals) ALWAYS surface even if heartbeat went stale!
+      if (empEsc) {
         visualState = 'stuck_escalated';
-        statusLabel = `卡住喊人：${empEsc.reason_type}`;
+        statusLabel = `卡住喊人：${formatEscalationReason(String(empEsc.reason_type))}${isStale ? ' · 心跳超期' : ''}`;
       } else if (empAppr) {
         visualState = 'waiting_approval';
-        statusLabel = '等待老板批准';
+        statusLabel = `等待总监批准${isStale ? ' · 心跳超期' : ''}`;
+      } else if (isStale) {
+        visualState = 'unknown_stale';
+        statusLabel = lastEv ? `状态未知（已超期 ${Math.round((ageSec ?? 0) / 60)} 分钟）` : '状态未知（无账本事件）';
       } else if (empReview) {
         visualState = 'in_review';
         statusLabel = `检查中：${empReview.code}`;
@@ -225,6 +246,8 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
       };
     });
 
+    const companyWorkOrderStats = summarizeOrders(allCompanyOrders.rows);
+
     const floors = depts.rows.map((d) => {
       const floorDesks = desks.filter((dk) => dk.departmentId === d.id);
       const floorEmpIds = new Set(floorDesks.map((dk) => dk.employeeId));
@@ -239,13 +262,23 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
           totalWorkOrders: p.total_work_orders,
           deliveredWorkOrders: p.delivered_work_orders
         }));
+      const spaceRole = resolveFloorSpaceRole(String(d.code), String(d.name));
+      const floorOrders =
+        spaceRole === 'executive' || spaceRole === 'delivery'
+          ? allCompanyOrders.rows
+          : allCompanyOrders.rows.filter(
+              (w) =>
+                (w.assignee_id && floorEmpIds.has(w.assignee_id)) ||
+                (w.reviewer_id && floorEmpIds.has(w.reviewer_id))
+            );
       return {
         floorNo: Number(d.floor_no),
         departmentId: d.id,
         departmentCode: d.code,
         departmentName: d.name,
-        spaceRole: resolveFloorSpaceRole(String(d.code), String(d.name)),
+        spaceRole,
         projects: floorProjects,
+        workOrderStats: summarizeOrders(floorOrders),
         desks: floorDesks
       };
     });
@@ -269,10 +302,12 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
         waitingApproval: desks.filter((d) => d.visualState === 'waiting_approval').length,
         stuckEscalated: desks.filter((d) => d.visualState === 'stuck_escalated').length,
         unknownStale: desks.filter((d) => d.visualState === 'unknown_stale').length,
+        staleCount: desks.filter((d) => d.isStale).length,
         idle: desks.filter((d) => d.visualState === 'idle').length,
         activeMeetings: activeMeetings.rowCount ?? 0,
         activeInteractions: activeInteractions.rowCount ?? 0,
-        activeProjects: projects.filter((p) => p.status === 'active').length
+        activeProjects: projects.filter((p) => p.status === 'active').length,
+        workOrderStats: companyWorkOrderStats
       },
       projects,
       activeMeetings: activeMeetings.rows,
