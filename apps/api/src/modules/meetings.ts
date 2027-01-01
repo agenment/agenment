@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { resolveFloorSpaceRole, resolveMeetingFloor } from '@agenment/shared';
 import { pool } from '../db/pool.js';
 import { resolveContext } from '../lib/auth.js';
 import { sha256Hex } from '../lib/crypto.js';
@@ -27,11 +28,41 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     const actor = await resolveContext(req);
     const body = z.object({
       topic: z.string().min(2).max(160),
-      floorNo: z.number().int().min(1).max(6).optional().default(5),
+      floorNo: z.number().int().min(1).max(12).optional(),
       hostEmployeeId: z.string().uuid().optional(),
       workOrderId: z.string().uuid().optional(),
       participantIds: z.array(z.string().uuid()).min(2).max(10)
     }).parse(req.body);
+
+    const companyDeptsRes = await pool.query(
+      `SELECT id, code, name, floor_no FROM departments WHERE company_id = $1 ORDER BY floor_no ASC`,
+      [actor.companyId]
+    );
+    const companyFloors = companyDeptsRes.rows.map((d) => ({
+      floorNo: Number(d.floor_no),
+      departmentCode: String(d.code),
+      departmentName: String(d.name),
+      spaceRole: resolveFloorSpaceRole(String(d.code), String(d.name))
+    }));
+    if (companyFloors.length === 0) {
+      return reply.code(400).send({ error: 'no_departments', message: '当前公司尚未配置任何楼层部门' });
+    }
+
+    let resolvedFloorNo: number;
+    if (body.floorNo != null) {
+      const exists = companyFloors.some((f) => f.floorNo === body.floorNo);
+      if (!exists) {
+        const available = companyFloors.map((f) => `${f.floorNo}F`).join('、');
+        return reply.code(400).send({
+          error: 'invalid_meeting_floor',
+          message: `当前公司不存在 ${body.floorNo}F，可用楼层为：${available}`
+        });
+      }
+      resolvedFloorNo = body.floorNo;
+    } else {
+      const picked = resolveMeetingFloor(companyFloors, body.workOrderId ? 'workorder' : 'executive');
+      resolvedFloorNo = picked?.floorNo ?? companyFloors[companyFloors.length - 1].floorNo;
+    }
 
     const uniqueIds = Array.from(new Set(body.participantIds));
     const empsRes = await pool.query(
@@ -92,7 +123,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       }
 
       const prompt = [
-        `你是真实虚拟公司会议助手，正在记录一场会议，议题：「${body.topic}」，地点：${body.floorNo}F 会议区。`,
+        `你是真实虚拟公司会议助手，正在记录一场会议，议题：「${body.topic}」，地点：${resolvedFloorNo}F 会议区。`,
         `公司真实编制（严禁编造人数）：${rosterSummary}。`,
         `公司标准四道质量闸门（严禁改名编造）：1.单元测试 → 2.Lint → 3.类型检查 → 4.Diff审查。`,
         woContext,
@@ -158,7 +189,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       [
         actor.companyId,
         body.topic,
-        body.floorNo,
+        resolvedFloorNo,
         host.id,
         linkedWorkOrderId,
         JSON.stringify(participants.map((p) => p.id)),
@@ -176,7 +207,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         actorId: p.id,
         entityType: 'employee_meeting',
         entityId: meeting.id,
-        payload: { topic: body.topic, floorNo: body.floorNo, role: p.id === host.id ? 'host' : 'participant' }
+        payload: { topic: body.topic, floorNo: resolvedFloorNo, role: p.id === host.id ? 'host' : 'participant' }
       });
     }
 

@@ -30,10 +30,12 @@ import {
 } from 'lucide-react';
 import { apiFetch, DESK_STATE_META, type ApiContext } from '../lib/api';
 import {
-  FLOOR_THEMES,
   LIGHTING_PRESETS,
   STATE_VISUALS,
+  resolveFloorTheme,
+  resolveMeetingFloor,
   type CameraProjectionMode,
+  type FloorSpaceRole,
   type LightingMode
 } from './building3d/constants';
 import {
@@ -91,7 +93,9 @@ export interface BuildingDesk {
   roleType: string;
   isHuman: boolean;
   departmentId: string;
+  departmentCode?: string;
   departmentName: string;
+  spaceRole?: FloorSpaceRole;
   floorNo: number;
   deskSlot: string;
   modelProfile: string;
@@ -151,7 +155,10 @@ export interface BuildingSnapshot {
   };
   generatedAt: string;
   summary: {
+    floorCount?: number;
     totalEmployees: number;
+    humanEmployees?: number;
+    aiEmployees?: number;
     working: number;
     inReview: number;
     waitingApproval: number;
@@ -170,6 +177,7 @@ export interface BuildingSnapshot {
     departmentId: string;
     departmentCode: string;
     departmentName: string;
+    spaceRole?: FloorSpaceRole;
     projects?: Array<{
       id: string;
       code: string;
@@ -269,28 +277,70 @@ export const Building3DView: React.FC<Props> = ({
     [snapshot]
   );
 
+  const execMeetingFloor = useMemo(
+    () => (snapshot ? resolveMeetingFloor(snapshot.floors, 'executive') : null),
+    [snapshot]
+  );
+  const deptMeetingFloor = useMemo(
+    () => (snapshot ? resolveMeetingFloor(snapshot.floors, 'floor', selectedFloor) : null),
+    [snapshot, selectedFloor]
+  );
+  const reviewMeetingFloor = useMemo(
+    () => (snapshot ? resolveMeetingFloor(snapshot.floors, 'workorder') : null),
+    [snapshot]
+  );
+
   const projects = useMemo(() => snapshot?.projects || [], [snapshot]);
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) || null,
     [projects, activeProjectId]
   );
 
+  // Reset transient selection/popover state whenever user switches to another company
   useEffect(() => {
-    if (allDesks.length >= 2 && !chatFromId) {
-      const tech = allDesks.find((d) => d.code === 'EMP-011') || allDesks[1];
-      const rev = allDesks.find((d) => d.code === 'EMP-015') || allDesks[0];
-      setChatFromId(tech.employeeId);
-      setChatToId(rev.employeeId);
+    setSelectedFloor(null);
+    setSelectedDesk(null);
+    setHoverInfo(null);
+    setShowMeetingMenu(false);
+    setShowChatMenu(false);
+    setShowFullDrawer(false);
+    setQuickAckBadge(null);
+    setQuickProjectId('');
+    setChatFromId('');
+    setChatToId('');
+    setActiveMeeting(null);
+    controllerRef.current?.setSelection(null, null);
+  }, [ctx.companyId]);
+
+  useEffect(() => {
+    if (allDesks.length < 2) {
+      setChatFromId('');
+      setChatToId('');
+      return;
     }
-  }, [allDesks, chatFromId]);
+    const validFrom = allDesks.some((d) => d.employeeId === chatFromId);
+    const validTo = allDesks.some((d) => d.employeeId === chatToId);
+    if (!validFrom || !validTo || chatFromId === chatToId) {
+      const first = allDesks.find((d) => d.code === 'EMP-011') || allDesks[allDesks.length - 1];
+      const second =
+        allDesks.find((d) => d.code === 'EMP-015' && d.employeeId !== first.employeeId) ||
+        allDesks.find((d) => d.employeeId !== first.employeeId) ||
+        allDesks[0];
+      setChatFromId(first.employeeId);
+      setChatToId(second.employeeId);
+    }
+  }, [allDesks, chatFromId, chatToId]);
 
   useEffect(() => {
     controllerRef.current?.setSelectedProject(activeProjectId || null);
   }, [activeProjectId]);
 
   useEffect(() => {
-    if (!quickProjectId && projects.length > 0) {
+    const validQuick = projects.some((p) => p.id === quickProjectId);
+    if ((!quickProjectId || !validQuick) && projects.length > 0) {
       setQuickProjectId(activeProjectId || projects[0].id);
+    } else if (projects.length === 0 && quickProjectId) {
+      setQuickProjectId('');
     }
   }, [projects, activeProjectId, quickProjectId]);
 
@@ -348,27 +398,30 @@ export const Building3DView: React.FC<Props> = ({
   const handleStartMeeting = async (scope: MeetingScope) => {
     setShowMeetingMenu(false);
     setSelectedDesk(null);
-    const targetFloorNo =
-      scope === 'executive' ? 6 : scope === 'workorder' ? 5 : selectedFloor || 3;
-    const floorObj = snapshot?.floors.find((f) => f.floorNo === targetFloorNo);
+    if (!snapshot || snapshot.floors.length === 0) return;
+
+    const floorObj = resolveMeetingFloor(snapshot.floors, scope, selectedFloor);
+    if (!floorObj) return;
+    const targetFloorNo = floorObj.floorNo;
+
     const defaultTopic =
       scope === 'executive'
-        ? '全公司高管调度与卡点拍板会'
+        ? `${floorObj.departmentName}高管调度与卡点拍板会`
         : scope === 'workorder'
           ? '在办工单与四道闸门联合评审会'
-          : `${targetFloorNo}F ${floorObj?.departmentName || '技术部'} 站立碰头会`;
+          : `${targetFloorNo}F ${floorObj.departmentName} 站立碰头会`;
     const topic = meetingTopic.trim() || defaultTopic;
     setMeetingTopic('');
 
     let participantDesks: BuildingDesk[] = [];
     if (scope === 'executive') {
-      participantDesks = allDesks.filter(
-        (d) => d.floorNo === 6 || d.roleType === 'manager' || d.roleType === 'boss'
-      ).slice(0, 6);
+      participantDesks = allDesks
+        .filter((d) => d.floorNo === targetFloorNo || d.roleType === 'manager' || d.roleType === 'boss')
+        .slice(0, 6);
     } else if (scope === 'workorder') {
       const ids = new Set<string>();
       for (const d of allDesks) {
-        if (d.floorNo === 5) ids.add(d.employeeId);
+        if (d.floorNo === targetFloorNo) ids.add(d.employeeId);
         if (d.activeWorkOrder?.assignee_id) ids.add(d.activeWorkOrder.assignee_id);
         if (d.activeWorkOrder?.reviewer_id) ids.add(d.activeWorkOrder.reviewer_id);
       }
@@ -378,6 +431,10 @@ export const Building3DView: React.FC<Props> = ({
     }
     if (participantDesks.length < 2) {
       participantDesks = allDesks.slice(0, Math.min(4, allDesks.length));
+    }
+    if (participantDesks.length < 2) {
+      onToast('当前公司编制不足 2 人，暂无法组织多人会议', true);
+      return;
     }
 
     setMeetingBusy(true);
@@ -593,7 +650,7 @@ export const Building3DView: React.FC<Props> = ({
         return;
       }
 
-      if (e.key >= '1' && e.key <= '6') {
+      if (e.key >= '1' && e.key <= '9') {
         const floorNo = Number(e.key);
         if (snapshot?.floors.some((f) => f.floorNo === floorNo)) {
           handleFocusFloor(floorNo);
@@ -762,9 +819,14 @@ export const Building3DView: React.FC<Props> = ({
       }
     }
 
+    const fallbackOwner =
+      selectedDesk?.name ||
+      deptMeetingFloor?.departmentName ||
+      snapshot?.floors[0]?.departmentName ||
+      '负责团队';
     const text =
       voiceNote.trim() ||
-      `明天前请${selectedDesk?.name || '技术部'}交付巡检汇总报告，验收标准：附实测日志`;
+      `明天前请${fallbackOwner}交付巡检汇总报告，验收标准：附实测日志`;
     try {
       const res = await apiFetch<{ workOrder: { code: string } }>('/api/voice/dispatch', ctx, {
         method: 'POST',
@@ -814,13 +876,19 @@ export const Building3DView: React.FC<Props> = ({
       ].filter((item) => item.count > 0)
     : [];
 
+  const humanCount =
+    snapshot?.summary.humanEmployees ?? allDesks.filter((d) => d.isHuman).length;
+  const aiCount =
+    snapshot?.summary.aiEmployees ?? Math.max(0, (snapshot?.summary.totalEmployees ?? 0) - humanCount);
+  const floorCount = snapshot?.floors.length ?? 0;
+
   return (
     <div className="relative w-full h-[calc(100vh-56px)] min-h-[600px] overflow-hidden select-none">
       {/* Full-bleed Three.js 3D Building Canvas */}
       <div
         ref={mountRef}
         className="absolute inset-0 w-full h-full"
-        aria-label="虚拟公司三维六层办公楼"
+        aria-label={floorCount > 0 ? `虚拟公司三维 ${floorCount} 层办公楼` : '虚拟公司三维办公楼'}
       />
 
       {!snapshot && (
@@ -852,7 +920,7 @@ export const Building3DView: React.FC<Props> = ({
             </button>
 
             <div
-              title="当前公司实编员工与在线人数（1 人类总监 + 18 AI 员工）"
+              title={`当前公司实编员工与在线人数（真人 ${humanCount} 名 + AI ${aiCount} 名）`}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs tabular-nums ${hudCard}`}
             >
               <span
@@ -1084,8 +1152,7 @@ export const Building3DView: React.FC<Props> = ({
             <span
               className="w-2.5 h-2.5 rounded-full shrink-0"
               style={{
-                backgroundColor:
-                  FLOOR_THEMES[focusedFloorObj.floorNo]?.fasciaHex || '#38bdf8'
+                backgroundColor: resolveFloorTheme(focusedFloorObj, snapshot?.company.name).fasciaHex
               }}
             />
             <span className="text-xs font-semibold whitespace-nowrap shrink-0">
@@ -1166,7 +1233,7 @@ export const Building3DView: React.FC<Props> = ({
           <button
             type="button"
             onClick={handleFocusOverview}
-            title="回到六层楼全景（快捷键 0）"
+            title={`回到 ${floorCount || 1} 层楼全景（快捷键 0）`}
             className={`w-12 h-9 rounded-xl border text-xs font-medium flex items-center justify-center transition-colors cursor-pointer ${
               selectedFloor === null ? hudBtnActive : hudBtnIdle
             }`}
@@ -1268,50 +1335,62 @@ export const Building3DView: React.FC<Props> = ({
                 }`}
               />
               <div className="space-y-1.5">
-                <button
-                  type="button"
-                  onClick={() => handleStartMeeting('executive')}
-                  className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
-                    isDark
-                      ? 'bg-white/6 border-white/10 hover:bg-white/14'
-                      : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
-                  }`}
-                >
-                  <div className="font-semibold">6F 全员高管会</div>
-                  <div className="text-[11px] opacity-70 mt-0.5">
-                    各部主管乘观光电梯上 6F 圆桌集合
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleStartMeeting('floor')}
-                  className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
-                    isDark
-                      ? 'bg-white/6 border-white/10 hover:bg-white/14'
-                      : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
-                  }`}
-                >
-                  <div className="font-semibold">
-                    {selectedFloor ? `${selectedFloor}F 本层部门碰头会` : '3F 技术部站立碰头会'}
-                  </div>
-                  <div className="text-[11px] opacity-70 mt-0.5">
-                    本层在岗员工起身到走廊围成一圈讨论
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleStartMeeting('workorder')}
-                  className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
-                    isDark
-                      ? 'bg-white/6 border-white/10 hover:bg-white/14'
-                      : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
-                  }`}
-                >
-                  <div className="font-semibold">5F 在办工单联合评审会</div>
-                  <div className="text-[11px] opacity-70 mt-0.5">
-                    施工者、异岗检查员与品控主管齐聚 5F
-                  </div>
-                </button>
+                {execMeetingFloor && (
+                  <button
+                    type="button"
+                    onClick={() => handleStartMeeting('executive')}
+                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
+                      isDark
+                        ? 'bg-white/6 border-white/10 hover:bg-white/14'
+                        : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
+                    }`}
+                  >
+                    <div className="font-semibold">
+                      {execMeetingFloor.floorNo}F {execMeetingFloor.departmentName} · 高管会
+                    </div>
+                    <div className="text-[11px] opacity-70 mt-0.5">
+                      {floorCount > 1
+                        ? `各层负责人乘观光电梯到 ${execMeetingFloor.floorNo}F 集合`
+                        : `管理层在 ${execMeetingFloor.floorNo}F 会议区集合`}
+                    </div>
+                  </button>
+                )}
+                {deptMeetingFloor && (
+                  <button
+                    type="button"
+                    onClick={() => handleStartMeeting('floor')}
+                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
+                      isDark
+                        ? 'bg-white/6 border-white/10 hover:bg-white/14'
+                        : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
+                    }`}
+                  >
+                    <div className="font-semibold">
+                      {deptMeetingFloor.floorNo}F {deptMeetingFloor.departmentName} 站立碰头会
+                    </div>
+                    <div className="text-[11px] opacity-70 mt-0.5">
+                      本层在岗员工起身到走廊围成一圈讨论
+                    </div>
+                  </button>
+                )}
+                {reviewMeetingFloor && (
+                  <button
+                    type="button"
+                    onClick={() => handleStartMeeting('workorder')}
+                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
+                      isDark
+                        ? 'bg-white/6 border-white/10 hover:bg-white/14'
+                        : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
+                    }`}
+                  >
+                    <div className="font-semibold">
+                      {reviewMeetingFloor.floorNo}F 在办工单联合评审会
+                    </div>
+                    <div className="text-[11px] opacity-70 mt-0.5">
+                      施工者、异岗检查员与负责人在 {reviewMeetingFloor.floorNo}F 核验
+                    </div>
+                  </button>
+                )}
               </div>
             </div>
           )}

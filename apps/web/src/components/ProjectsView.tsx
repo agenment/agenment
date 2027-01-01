@@ -78,7 +78,11 @@ export const ProjectsView: React.FC<{
   }, [loadProjects]);
 
   useEffect(() => {
-    if (!leadId && employees.length > 0) {
+    if (employees.length === 0) {
+      setLeadId('');
+      return;
+    }
+    if (!employees.some((e) => e.id === leadId)) {
       const mgr = employees.find((e) => e.role_type === 'manager') || employees[0];
       setLeadId(mgr.id);
     }

@@ -1,5 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import {
+  alignDeskSlotToFloor,
+  formatDepartmentGroupLabel,
+  formatDeskSlot,
+  parseDeskSlotFloor,
+  resolveFloorSpaceRole
+} from '@agenment/shared';
 import { pool, withTx } from '../db/pool.js';
 import { hasScopeAccess, hasToolAccess, requireRoles, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
@@ -59,7 +66,12 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
        ORDER BY d.floor_no DESC, d.sort_order ASC`,
       [actor.companyId]
     );
-    return { departments: res.rows };
+    return {
+      departments: res.rows.map((d) => ({
+        ...d,
+        space_role: resolveFloorSpaceRole(String(d.code), String(d.name))
+      }))
+    };
   });
 
   app.post('/api/departments', async (req, reply) => {
@@ -68,21 +80,54 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     const body = z.object({
       code: z.string().min(2).max(32),
       name: z.string().min(1).max(60),
-      floorNo: z.number().int().min(1).max(12)
+      floorNo: z.number().int().min(1).max(12).optional()
     }).parse(req.body);
-    const res = await pool.query(
-      `INSERT INTO departments (company_id, code, name, floor_no) VALUES ($1,$2,$3,$4) RETURNING *`,
-      [actor.companyId, body.code, body.name, body.floorNo]
+
+    const existingFloorsRes = await pool.query(
+      `SELECT floor_no FROM departments WHERE company_id = $1 ORDER BY floor_no ASC`,
+      [actor.companyId]
     );
+    const existingFloors = existingFloorsRes.rows.map((r) => Number(r.floor_no));
+    const maxFloor = existingFloors.length > 0 ? existingFloors[existingFloors.length - 1] : 0;
+    const nextExpectedFloor = maxFloor + 1;
+    const targetFloorNo = body.floorNo ?? nextExpectedFloor;
+
+    if (targetFloorNo > 12) {
+      return reply.code(400).send({
+        error: 'max_floors_reached',
+        message: '单家公司大楼最多支持 12 层'
+      });
+    }
+    if (existingFloors.includes(targetFloorNo)) {
+      return reply.code(409).send({
+        error: 'floor_already_occupied',
+        message: `${targetFloorNo}F 已有部门占用，请分配下一连续楼层 ${nextExpectedFloor}F`
+      });
+    }
+    if (targetFloorNo > nextExpectedFloor) {
+      return reply.code(400).send({
+        error: 'floor_out_of_sequence',
+        message: `当前公司共 ${maxFloor} 层，新增部门楼层不得跳过 ${nextExpectedFloor}F 直接设为 ${targetFloorNo}F`
+      });
+    }
+
+    const res = await pool.query(
+      `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1,$2,$3,$4,$4) RETURNING *`,
+      [actor.companyId, body.code, body.name, targetFloorNo]
+    );
+    const department = {
+      ...res.rows[0],
+      space_role: resolveFloorSpaceRole(String(res.rows[0].code), String(res.rows[0].name))
+    };
     await appendLedgerEvent({
       companyId: actor.companyId,
       eventType: 'department.created',
       actorId: actor.employeeId || null,
       entityType: 'department',
-      entityId: res.rows[0].id,
-      payload: body
+      entityId: department.id,
+      payload: { code: body.code, name: body.name, floorNo: targetFloorNo }
     });
-    return reply.code(201).send({ department: res.rows[0] });
+    return reply.code(201).send({ department });
   });
 
   app.get('/api/employees', async (req) => {
@@ -128,22 +173,50 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       allowedDocScopes: z.array(z.string()).optional().default(['company_handbook']),
       monthlyBudgetUsd: z.number().positive().optional().default(200),
       sensitiveIsolated: z.boolean().optional().default(false),
-      deskSlot: z.string().optional().default('3F-D1'),
+      deskSlot: z.string().trim().min(1).max(24).optional(),
       systemPrompt: z.string().optional().default('')
     }).parse(req.body);
+
+    const deptRes = await pool.query(
+      `SELECT id, name, floor_no,
+              (SELECT count(*)::int FROM employees e WHERE e.department_id = d.id AND e.active = TRUE) AS headcount
+       FROM departments d
+       WHERE d.id = $1 AND d.company_id = $2`,
+      [body.departmentId, actor.companyId]
+    );
+    if (!deptRes.rowCount) {
+      return reply.code(404).send({ error: 'department_not_found', message: '所选部门不属于当前公司或不存在' });
+    }
+    const dept = deptRes.rows[0];
+    const deptFloorNo = Number(dept.floor_no);
+
+    let resolvedDeskSlot: string;
+    if (body.deskSlot) {
+      const explicitFloor = parseDeskSlotFloor(body.deskSlot);
+      if (explicitFloor !== null && explicitFloor !== deptFloorNo) {
+        return reply.code(400).send({
+          error: 'desk_slot_floor_mismatch',
+          message: `工位号「${body.deskSlot}」与所属部门楼层 ${deptFloorNo}F 不一致`
+        });
+      }
+      resolvedDeskSlot = alignDeskSlotToFloor(body.deskSlot, deptFloorNo);
+    } else {
+      resolvedDeskSlot = formatDeskSlot(deptFloorNo, Number(dept.headcount || 0));
+    }
+    const groupLabel = formatDepartmentGroupLabel(deptFloorNo, String(dept.name));
 
     const res = await pool.query(
       `INSERT INTO employees (
          company_id, department_id, code, name, title, role_type, is_human, manager_id,
          model_profile, fallback_models, allowed_tools, allowed_doc_scopes,
-         monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,$14,$15,$16)
+         monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt, omb_group_label
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17)
        RETURNING *`,
       [
         actor.companyId, body.departmentId, body.code, body.name, body.title, body.roleType, body.isHuman,
         body.managerId ?? null, body.modelProfile, JSON.stringify(body.fallbackModels),
         JSON.stringify(body.allowedTools), JSON.stringify(body.allowedDocScopes),
-        body.monthlyBudgetUsd, body.sensitiveIsolated, body.deskSlot, body.systemPrompt
+        body.monthlyBudgetUsd, body.sensitiveIsolated, resolvedDeskSlot, body.systemPrompt, groupLabel
       ]
     );
     await appendLedgerEvent({
@@ -152,7 +225,7 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       actorId: actor.employeeId || null,
       entityType: 'employee',
       entityId: res.rows[0].id,
-      payload: { code: body.code, name: body.name, title: body.title, isHuman: body.isHuman }
+      payload: { code: body.code, name: body.name, title: body.title, isHuman: body.isHuman, deskSlot: resolvedDeskSlot }
     });
     return reply.code(201).send({ employee: res.rows[0] });
   });
@@ -358,7 +431,7 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       targetDepartmentId: z.string().uuid(),
       code: z.string().min(2),
       name: z.string().min(1),
-      deskSlot: z.string().optional().default('3F-NEW')
+      deskSlot: z.string().trim().min(1).max(24).optional()
     }).parse(req.body);
 
     const tplRes = await pool.query(`SELECT * FROM employee_templates WHERE id = $1`, [id]);
@@ -366,17 +439,49 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     const tpl = tplRes.rows[0];
     const targetCompanyId = body.targetCompanyId ?? actor.companyId;
 
+    const deptRes = await pool.query(
+      `SELECT id, name, floor_no,
+              (SELECT count(*)::int FROM employees e WHERE e.department_id = d.id AND e.active = TRUE) AS headcount
+       FROM departments d
+       WHERE d.id = $1 AND d.company_id = $2`,
+      [body.targetDepartmentId, targetCompanyId]
+    );
+    if (!deptRes.rowCount) {
+      return reply.code(404).send({
+        error: 'department_not_found',
+        message: '目标部门不属于所选目标公司或不存在'
+      });
+    }
+    const dept = deptRes.rows[0];
+    const deptFloorNo = Number(dept.floor_no);
+
+    let resolvedDeskSlot: string;
+    if (body.deskSlot) {
+      const explicitFloor = parseDeskSlotFloor(body.deskSlot);
+      if (explicitFloor !== null && explicitFloor !== deptFloorNo) {
+        return reply.code(400).send({
+          error: 'desk_slot_floor_mismatch',
+          message: `工位号「${body.deskSlot}」与目标部门楼层 ${deptFloorNo}F 不一致`
+        });
+      }
+      resolvedDeskSlot = alignDeskSlotToFloor(body.deskSlot, deptFloorNo);
+    } else {
+      resolvedDeskSlot = formatDeskSlot(deptFloorNo, Number(dept.headcount || 0));
+    }
+    const groupLabel = formatDepartmentGroupLabel(deptFloorNo, String(dept.name));
+
     const empRes = await pool.query(
       `INSERT INTO employees (
          company_id, department_id, code, name, title, role_type, is_human,
          model_profile, fallback_models, allowed_tools, allowed_doc_scopes,
-         monthly_budget_usd, desk_slot, system_prompt
-       ) VALUES ($1,$2,$3,$4,$5,$6,FALSE,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12,$13)
+         monthly_budget_usd, desk_slot, system_prompt, omb_group_label
+       ) VALUES ($1,$2,$3,$4,$5,$6,FALSE,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12,$13,$14)
        RETURNING *`,
       [
         targetCompanyId, body.targetDepartmentId, body.code, body.name, tpl.title, tpl.role_type,
         tpl.model_profile, JSON.stringify(tpl.fallback_models), JSON.stringify(tpl.allowed_tools),
-        JSON.stringify(tpl.allowed_doc_scopes), tpl.default_budget_usd, body.deskSlot, tpl.system_prompt
+        JSON.stringify(tpl.allowed_doc_scopes), tpl.default_budget_usd, resolvedDeskSlot, tpl.system_prompt,
+        groupLabel
       ]
     );
     await appendLedgerEvent({
@@ -385,7 +490,7 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       actorId: actor.employeeId || null,
       entityType: 'employee',
       entityId: empRes.rows[0].id,
-      payload: { templateId: id, templateName: tpl.name, code: body.code, name: body.name }
+      payload: { templateId: id, templateName: tpl.name, code: body.code, name: body.name, deskSlot: resolvedDeskSlot }
     });
     return reply.code(201).send({ employee: empRes.rows[0] });
   });

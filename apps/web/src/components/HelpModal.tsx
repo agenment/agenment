@@ -16,6 +16,7 @@ interface HelpModalProps {
   staleThresholdSec?: number;
   runtimeAdapter?: string;
   workstationProvider?: string;
+  floors?: Array<{ floorNo: number; departmentName: string }>;
 }
 
 type HelpSection = 'guide' | 'legend' | 'shortcuts' | 'faq';
@@ -25,7 +26,8 @@ export const HelpModal: React.FC<HelpModalProps> = ({
   onClose,
   staleThresholdSec = 1800,
   runtimeAdapter = 'openmausbot',
-  workstationProvider = 'pve'
+  workstationProvider = 'pve',
+  floors = []
 }) => {
   const [section, setSection] = useState<HelpSection>('guide');
 
@@ -41,6 +43,13 @@ export const HelpModal: React.FC<HelpModalProps> = ({
   if (!open) return null;
 
   const staleMinutes = Math.round(staleThresholdSec / 60);
+  const sortedFloorsDesc = [...floors].sort((a, b) => b.floorNo - a.floorNo);
+  const floorCount = sortedFloorsDesc.length;
+  const maxFloorNo = floorCount > 0 ? sortedFloorsDesc[0].floorNo : 6;
+  const floorListSummary =
+    floorCount > 0
+      ? sortedFloorsDesc.map((f) => `${f.floorNo}F ${f.departmentName}`).join('、')
+      : '决策层、交付与总控中心、科研部、技术部、职能部与大堂';
 
   const SECTIONS: Array<{ id: HelpSection; label: string; icon: React.ReactNode }> = [
     { id: 'guide', label: '快速上手', icon: <Compass className="w-3.5 h-3.5" /> },
@@ -62,15 +71,21 @@ export const HelpModal: React.FC<HelpModalProps> = ({
   ];
 
   const SHORTCUTS: Array<{ keys: string[]; action: string }> = [
-    { keys: ['左键拖动'], action: '360° 环绕观察六层办公楼（手掌模式下上下平移）' },
+    { keys: ['左键拖动'], action: '360° 环绕观察办公楼（手掌模式下上下平移）' },
     { keys: ['右键', '或', '空格+拖动'], action: '上下左右自由拖拽平移楼体位置' },
     { keys: ['H'], action: '切换左键旋转环绕 / 手掌上下拖拽模式' },
     { keys: ['↑', '/', '↓'], action: '上下平滑升降楼体观察视角' },
     { keys: ['滚轮 / 双指'], action: '平滑放大或拉远视角' },
     { keys: ['点击楼层'], action: '拉近至对应部门并展开该层员工列表' },
     { keys: ['点击员工'], action: '打开工位详情、账本溯源与文字/语音派活抽屉' },
-    { keys: ['1', '–', '6'], action: '快速切换 1F 至 6F 楼层视角' },
-    { keys: ['0', '或', 'R'], action: '一键回到六层楼全景' },
+    {
+      keys: maxFloorNo > 1 ? ['1', '–', String(Math.min(9, maxFloorNo))] : ['1'],
+      action:
+        maxFloorNo > 1
+          ? `快速切换 1F 至 ${Math.min(9, maxFloorNo)}F 楼层视角`
+          : '快速定位 1F 楼层视角'
+    },
+    { keys: ['0', '或', 'R'], action: `一键回到${floorCount > 0 ? ` ${floorCount} 层楼` : '大楼'}全景` },
     { keys: ['F'], action: '切换至正立面完整居中视角' },
     { keys: ['I'], action: '显示或隐藏员工协作互动连线' },
     { keys: ['+', '/', '-'], action: '缩放镜头焦距' },
@@ -147,7 +162,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({
                   为什么首页只展示三维大楼
                 </div>
                 <p className="text-stone-600">
-                  大楼是全公司运行状态的实时全貌：6 层楼分别对应决策层、交付与总控中心、科研部、技术部、职能部与大堂。不用在一堆表格里翻找，抬头就能看到谁在干活、谁卡住喊人、谁在等你拍板；需要派单时直接点人即可。
+                  大楼是当前公司运行状态的实时全貌：当前共 {floorCount || 6} 层，分别为 {floorListSummary}。不用在一堆表格里翻找，抬头就能看到谁在干活、谁卡住喊人、谁在等你拍板；需要派单时直接点人即可。
                 </p>
               </div>
 

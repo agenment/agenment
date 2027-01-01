@@ -1,3 +1,5 @@
+export * from './building.js';
+
 export type RoleType = 'boss' | 'manager' | 'worker' | 'reviewer';
 
 export type WorkOrderStatus =

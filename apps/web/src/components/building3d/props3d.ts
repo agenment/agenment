@@ -4,6 +4,7 @@ import {
   STATE_VISUALS,
   resolveCharacterPersona,
   type CharacterPersona,
+  type FloorSpaceRole,
   type FloorTheme
 } from './constants';
 import {
@@ -79,15 +80,15 @@ export interface DeskLayoutSlot {
 }
 
 /**
- * Computes 100% unobstructed desk slots across all 6 floors so all 19 employees
- * remain clearly visible and countable from BOTH front elevation and 3/4 overview cameras.
+ * Computes 100% unobstructed desk slots based on a floor's functional spaceRole (never hardcoded floorNo),
+ * so every company layout (1F, 2F, 6F, or custom N floors) aligns desks with its real room furnishings.
  */
-export function computeFloorDeskSlots(floorNo: number, count: number): DeskLayoutSlot[] {
+export function computeFloorDeskSlots(spaceRole: FloorSpaceRole, count: number): DeskLayoutSlot[] {
   const { slabW } = BUILDING_DIMS;
   if (count <= 0) return [];
 
-  // 1F Lobby (1): centered slightly left behind reception counter, standing gracefully
-  if (floorNo === 1) {
+  // Lobby: centered slightly left behind reception counter, standing gracefully
+  if (spaceRole === 'lobby') {
     if (count === 1) return [{ x: -1.25, z: 0.35, rotY: 0 }];
     return Array.from({ length: count }, (_, i) => {
       const span = Math.min(slabW - 4.0, (count - 1) * 3.0);
@@ -96,20 +97,20 @@ export function computeFloorDeskSlots(floorNo: number, count: number): DeskLayou
     });
   }
 
-  // 6F Executive (3): wide spacious row with zero props blocking Director at x=0
-  if (floorNo === 6 && count <= 3) {
+  // Executive suite: wide spacious row clear of front conference table, hologram & companion robot
+  if (spaceRole === 'executive' && count <= 3) {
     const xs = count === 1 ? [0] : count === 2 ? [-3.6, 3.6] : [0, -4.25, 4.25];
     const zs = count === 3 ? [-1.15, -1.05, -1.05] : [-1.1, -1.1];
     return xs.map((x, i) => ({ x, z: zs[i] ?? -1.1, rotY: 0 }));
   }
 
-  // 5F Quality & Delivery (2): open left half, completely unobstructed by right-side 4-gate pipeline!
-  if (floorNo === 5 && count <= 3) {
+  // Delivery / QA floor: open left half, completely unobstructed by right-side 4-gate pipeline
+  if (spaceRole === 'delivery' && count <= 3) {
     const xs = count === 1 ? [-3.2] : count === 2 ? [-4.65, -1.9] : [-4.7, -2.1, 0.5];
     return xs.map((x) => ({ x, z: 0.35, rotY: 0 }));
   }
 
-  // 4F Research (4) & 2F Admin (3): generous single panoramic row
+  // Small-to-medium floors (Research, Admin, Ops, General, <=4 staff): generous single panoramic row
   if (count <= 4) {
     const usableW = slabW - 2.4;
     const step = usableW / count;
@@ -120,9 +121,7 @@ export function computeFloorDeskSlots(floorNo: number, count: number): DeskLayou
     }));
   }
 
-  // 3F Tech (6 engineers): mathematically staggered two-row theater layout!
-  // Back row shifted right [-3.55, +0.65, +4.75], front row shifted left [-4.85, -0.75, +3.35]
-  // Guarantees 1.3m–2.5m clear sightline separation from BOTH front (az=0) and 3/4 (az=+0.26) views!
+  // 6-person engineering studio: mathematically staggered two-row theater layout
   if (count === 6) {
     return [
       { x: -3.55, z: -2.15, rotY: 0 },
@@ -294,6 +293,7 @@ export function createWorkstationUnit(params: {
   name: string;
   title: string;
   floorNo: number;
+  spaceRole: FloorSpaceRole;
   roleType: string;
   isHuman: boolean;
   sensitiveIsolated: boolean;
@@ -319,7 +319,7 @@ export function createWorkstationUnit(params: {
 } {
   const {
     code,
-    floorNo,
+    spaceRole,
     isHuman,
     sensitiveIsolated,
     visualState,
@@ -475,7 +475,7 @@ export function createWorkstationUnit(params: {
   };
 
   addMonitor(monitorX, 0.36, -0.34, 0.52, 0.31);
-  if ((floorNo === 3 || floorNo === 4) && !isReception) {
+  if ((spaceRole === 'tech' || spaceRole === 'ops' || spaceRole === 'research') && !isReception) {
     addMonitor(monitorX + 0.36, 0.14, -0.92, 0.38, 0.26);
   }
 
@@ -576,7 +576,7 @@ export function createWorkstationUnit(params: {
   // =========================================================================
   actorRoot.position.copy(seatWorldPos);
 
-  const standingDefault = Boolean(persona.standingDefault);
+  const standingDefault = Boolean(isReception && persona.standingDefault);
   const baseUpperSeatedY = 0.78;   // Pelvis/waist sits comfortably on chair, chest & head high above 0.56 desk!
   const baseUpperStandingY = 0.98; // Full graceful 1.68m standing stature!
   const upperBody = new THREE.Group();
@@ -1368,17 +1368,18 @@ export function createFloorDecor(
   const { slabW, slabD, floorH } = BUILDING_DIMS;
   const backZ = -slabD / 2 + 0.2;
 
-  const rugW = theme.floorNo === 1 ? 4.4 : slabW - 2.2;
-  const rugD = theme.floorNo === 1 ? slabD - 0.8 : slabD - 2.2;
+  const isLobby = theme.spaceRole === 'lobby';
+  const rugW = isLobby ? 4.4 : slabW - 2.2;
+  const rugD = isLobby ? slabD - 0.8 : slabD - 2.2;
   const rug = new THREE.Mesh(
     new THREE.BoxGeometry(rugW, 0.025, rugD),
     new THREE.MeshStandardMaterial({ color: theme.rugHex, roughness: 0.85 })
   );
-  rug.position.set(0, 0.014, theme.floorNo === 1 ? 0.55 : 0.15);
+  rug.position.set(0, 0.014, isLobby ? 0.55 : 0.15);
   rug.receiveShadow = true;
   g.add(rug);
 
-  // Luminous back wall project & analytics display
+  // Luminous back wall project & analytics display (calibrated below upper-slab overhang & clear of ceiling fixtures)
   const boardTex = createWallBoardTexture(theme, floorProjects);
   const wallBoardMat = new THREE.MeshStandardMaterial({
     map: boardTex,
@@ -1388,7 +1389,7 @@ export function createFloorDecor(
     roughness: 0.28
   });
   const board = new THREE.Mesh(new THREE.PlaneGeometry(4.75, 1.82), wallBoardMat);
-  board.position.set(0, 1.86, backZ + 0.05);
+  board.position.set(0, 1.94, backZ + 0.05);
   g.add(board);
 
   // Warm tungsten ceiling light bars
@@ -1404,17 +1405,16 @@ export function createFloorDecor(
     g.add(strip);
   }
 
-  const pLeft = createBonsaiPlanter(theme.floorNo === 1 ? 1.15 : 0.88);
+  const pLeft = createBonsaiPlanter(isLobby ? 1.15 : 0.88);
   pLeft.position.set(-slabW / 2 + 0.85, 0, -slabD / 2 + 0.85);
   g.add(pLeft);
 
-  const pRight = createBonsaiPlanter(theme.floorNo === 1 ? 1.15 : 0.88);
+  const pRight = createBonsaiPlanter(isLobby ? 1.15 : 0.88);
   pRight.position.set(slabW / 2 - 0.85, 0, -slabD / 2 + 0.85);
   g.add(pRight);
 
-  if (theme.floorNo === 6) {
-    // 6F Executive: Low conference table + Hologram & Companion Robot placed gracefully to right-front
-    // so Director 赵明远 at x=0 is 100% UNOBSTRUCTED!
+  if (theme.spaceRole === 'executive') {
+    // Executive suite: low conference table + hologram & companion robot placed gracefully to right-front
     const confTable = createExecutiveConferenceTable();
     confTable.position.set(-0.2, 0, 2.15);
     g.add(confTable);
@@ -1440,12 +1440,13 @@ export function createFloorDecor(
     robot.name = 'companion-robot';
     g.add(robot);
 
-    for (const px of [-2.5, 0, 2.5]) {
+    // Flanking warm executive pendant lamps (avoiding x=0 so central back wallboard stays 100% unobstructed)
+    for (const px of [-2.9, 2.9]) {
       const cord = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.016, 0.016, 0.64, 6),
+        new THREE.CylinderGeometry(0.016, 0.016, 0.44, 6),
         new THREE.MeshStandardMaterial({ color: 0x18181b })
       );
-      cord.position.set(px, ceilingY - 0.32, 1.7);
+      cord.position.set(px, ceilingY - 0.22, 1.7);
       g.add(cord);
       const dome = new THREE.Mesh(
         new THREE.ConeGeometry(0.28, 0.2, 16),
@@ -1457,14 +1458,14 @@ export function createFloorDecor(
           roughness: 0.25
         })
       );
-      dome.position.set(px, ceilingY - 0.66, 1.7);
+      dome.position.set(px, ceilingY - 0.46, 1.7);
       g.add(dome);
     }
     const shelf = createBookshelf();
     shelf.position.set(4.9, 0, backZ + 0.26);
     g.add(shelf);
-  } else if (theme.floorNo === 5) {
-    // 5F: 4-Gate Quality Pipeline cleanly on right-center rear (ZERO overlap with 林知 & 严明 on left!)
+  } else if (theme.spaceRole === 'delivery') {
+    // Delivery & QA: 4-Gate Quality Pipeline cleanly on right-center rear
     const pipeline = createFourGatePipeline();
     pipeline.position.set(2.55, 0, -0.85);
     g.add(pipeline);
@@ -1472,8 +1473,8 @@ export function createFloorDecor(
     const lounge = createBeanbagLounge();
     lounge.position.set(3.85, 0, 2.15);
     g.add(lounge);
-  } else if (theme.floorNo === 4) {
-    // 4F: Dual Bookshelves on back wall + Science Lab Bench neatly tucked to front-right corner (never blocks 4 scientists!)
+  } else if (theme.spaceRole === 'research') {
+    // Research: dual bookshelves + science lab bench tucked to front-right corner
     const s1 = createBookshelf();
     s1.position.set(-4.65, 0, backZ + 0.26);
     g.add(s1);
@@ -1485,14 +1486,14 @@ export function createFloorDecor(
     labBench.position.set(5.2, 0, 2.35);
     labBench.rotation.y = -0.45;
     g.add(labBench);
-  } else if (theme.floorNo === 3) {
+  } else if (theme.spaceRole === 'tech' || theme.spaceRole === 'ops') {
     const r1 = createServerRack();
     r1.position.set(-5.35, 0, backZ + 0.46);
     g.add(r1);
     const r2 = createServerRack();
     r2.position.set(5.35, 0, backZ + 0.46);
     g.add(r2);
-  } else if (theme.floorNo === 2) {
+  } else if (theme.spaceRole === 'admin') {
     const s1 = createBookshelf();
     s1.position.set(-4.55, 0, backZ + 0.26);
     g.add(s1);
@@ -1503,7 +1504,7 @@ export function createFloorDecor(
       cab.castShadow = true;
       g.add(cab);
     }
-  } else if (theme.floorNo === 1) {
+  } else if (theme.spaceRole === 'lobby') {
     const cyanArch = new THREE.Mesh(
       new THREE.TorusGeometry(2.15, 0.045, 10, 36, Math.PI),
       new THREE.MeshStandardMaterial({
@@ -1529,6 +1530,10 @@ export function createFloorDecor(
     const frontPlantR = createBonsaiPlanter(1.0);
     frontPlantR.position.set(slabW / 2 - 1.0, 0, slabD / 2 - 0.85);
     g.add(frontPlantR);
+  } else {
+    const shelf = createBookshelf();
+    shelf.position.set(4.75, 0, backZ + 0.26);
+    g.add(shelf);
   }
 
   return { group: g, wallBoardMat };

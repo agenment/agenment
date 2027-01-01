@@ -57,12 +57,16 @@ export const WorkflowCanvasView: React.FC<{
   const load = async () => {
     const res = await apiFetch<{ workflows: WorkflowRecord[] }>('/api/workflows', ctx);
     setWorkflows(res.workflows);
-    if (!selectedId && res.workflows.length > 0) {
-      setSelectedId(res.workflows[0].id);
-    }
+    setSelectedId((prev) =>
+      res.workflows.some((w) => w.id === prev) ? prev : (res.workflows[0]?.id || '')
+    );
   };
 
   useEffect(() => {
+    setSelectedId('');
+    setSelectedNode(null);
+    setDryTrace([]);
+    setVersions([]);
     load().catch(() => undefined);
   }, [ctx.companyId]);
 

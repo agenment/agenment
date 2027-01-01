@@ -41,7 +41,7 @@ export default function App() {
   const [companies, setCompanies] = useState<Company[]>([]);
   const [companyId, setCompanyId] = useState<string>('');
   const [employees, setEmployees] = useState<
-    Array<{ id: string; code: string; name: string; title: string; role_type: string }>
+    Array<{ id: string; code: string; name: string; title: string; role_type: string; is_human: boolean }>
   >([]);
   const [actorId, setActorId] = useState<string>('');
   const [snapshot, setSnapshot] = useState<BuildingSnapshot | null>(null);
@@ -51,6 +51,7 @@ export default function App() {
   const [showHelp, setShowHelp] = useState(false);
   const [newCompName, setNewCompName] = useState('');
   const [newCompSlug, setNewCompSlug] = useState('');
+  const [newCompPreset19, setNewCompPreset19] = useState(true);
 
   const showToast = useCallback((msg: string, isError?: boolean) => {
     setToast({ msg, isError });
@@ -86,6 +87,7 @@ export default function App() {
   }, [loadCompanies]);
 
   useEffect(() => {
+    setFocusedProjectId(null);
     loadCompanyData().catch(() => undefined);
   }, [loadCompanyData]);
 
@@ -167,15 +169,20 @@ export default function App() {
         body: {
           name: newCompName.trim(),
           slug: newCompSlug.trim().toLowerCase(),
-          bootstrapPreset19: true
+          bootstrapPreset19: newCompPreset19
         }
       });
       setShowNewCompany(false);
       setNewCompName('');
       setNewCompSlug('');
+      setNewCompPreset19(true);
       await loadCompanies();
       setCompanyId(res.company.id);
-      showToast(`已成立新虚拟公司「${res.company.name}」（预置 19 岗位，账本完全隔离）`);
+      showToast(
+        newCompPreset19
+          ? `已成立新虚拟公司「${res.company.name}」（预置 6 层 19 岗位，账本完全隔离）`
+          : `已成立新虚拟公司「${res.company.name}」（初始 1F 决策层，账本完全隔离）`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '创建公司失败', true);
     }
@@ -464,6 +471,7 @@ export default function App() {
         staleThresholdSec={snapshot?.company.staleThresholdSec}
         runtimeAdapter={snapshot?.company.runtimeAdapter}
         workstationProvider={snapshot?.company.workstationProvider}
+        floors={snapshot?.floors}
       />
 
       {/* New Company Modal */}
@@ -494,8 +502,21 @@ export default function App() {
               placeholder="英文标识（小写字母和短横线，如 demo-branch）"
               className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200"
             />
+            <label className="flex items-start gap-2 text-xs text-zinc-700 cursor-pointer pt-0.5">
+              <input
+                type="checkbox"
+                checked={newCompPreset19}
+                onChange={(e) => setNewCompPreset19(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                预置标准 6 层 19 岗位总部编制（取消勾选则以 1F 决策层单层起步，后续按需逐层扩展）
+              </span>
+            </label>
             <p className="text-[11px] text-stone-500">
-              将自动一键预置全套 6 层部门、19 岗位编制与默认对外动作批准线。
+              {newCompPreset19
+                ? '将自动一键预置 6 层部门、19 岗位编制与默认对外动作批准线。'
+                : '将创建 1F 决策层与默认对外动作批准线，可在「编制排班」按需扩编。'}
             </p>
             <div className="flex gap-2">
               <button

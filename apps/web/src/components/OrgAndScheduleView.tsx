@@ -79,6 +79,7 @@ export const OrgAndScheduleView: React.FC<{
   const [cloneCode, setCloneCode] = useState('');
   const [cloneDeptId, setCloneDeptId] = useState('');
   const [cloneCompanyId, setCloneCompanyId] = useState(ctx.companyId);
+  const [cloneTargetDepts, setCloneTargetDepts] = useState<Array<{ id: string; name: string; floor_no: number }>>([]);
 
   const load = async () => {
     const [d, e, t, s] = await Promise.all([
@@ -92,14 +93,38 @@ export const OrgAndScheduleView: React.FC<{
     setTemplates(t.templates);
     setSchedules(s.schedules);
     setConflicts(s.conflicts);
-    if (!hireDept && d.departments[0]) setHireDept(d.departments[0].id);
-    if (!cloneDeptId && d.departments[0]) setCloneDeptId(d.departments[0].id);
+    setHireDept((prev) =>
+      d.departments.some((dep) => dep.id === prev) ? prev : (d.departments[0]?.id || '')
+    );
+    if (cloneCompanyId === ctx.companyId) {
+      setCloneTargetDepts(d.departments);
+      setCloneDeptId((prev) =>
+        d.departments.some((dep) => dep.id === prev) ? prev : (d.departments[0]?.id || '')
+      );
+    }
   };
 
   useEffect(() => {
     setCloneCompanyId(ctx.companyId);
+    setHireDept('');
+    setCloneDeptId('');
     load().catch(() => undefined);
   }, [ctx.companyId]);
+
+  useEffect(() => {
+    if (!cloneCompanyId) return;
+    apiFetch<{ departments: Array<{ id: string; name: string; floor_no: number }> }>('/api/departments', {
+      companyId: cloneCompanyId,
+      actorId: ctx.actorId
+    })
+      .then((res) => {
+        setCloneTargetDepts(res.departments);
+        setCloneDeptId((prev) =>
+          res.departments.some((dep) => dep.id === prev) ? prev : (res.departments[0]?.id || '')
+        );
+      })
+      .catch(() => setCloneTargetDepts([]));
+  }, [cloneCompanyId, ctx.actorId]);
 
   const handleHire = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -331,7 +356,7 @@ export const OrgAndScheduleView: React.FC<{
               {companies.map((c) => <option key={c.id} value={c.id}>目标公司：{c.name}</option>)}
             </select>
             <select value={cloneDeptId} onChange={(e) => setCloneDeptId(e.target.value)} className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 bg-white">
-              {departments.map((d) => <option key={d.id} value={d.id}>目标部门：{d.floor_no}F {d.name}</option>)}
+              {cloneTargetDepts.map((d) => <option key={d.id} value={d.id}>目标部门：{d.floor_no}F {d.name}</option>)}
             </select>
             <div className="flex gap-2 pt-1">
               <button type="button" onClick={() => setCloneTpl(null)} className="flex-1 py-2 rounded-xl border border-stone-200 text-xs cursor-pointer">取消</button>

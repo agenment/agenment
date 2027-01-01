@@ -78,9 +78,16 @@ export const KnowledgeDeliverablesView: React.FC<{
   }, [ctx.companyId]);
 
   useEffect(() => {
-    const target = selectedEmpId || employees.find((e) => e.code === 'EMP-008')?.id || employees[0]?.id;
-    if (!target) return;
-    if (!selectedEmpId) setSelectedEmpId(target);
+    const valid = employees.some((e) => e.id === selectedEmpId);
+    const target = valid
+      ? selectedEmpId
+      : (employees.find((e) => e.code === 'EMP-008')?.id || employees[0]?.id || '');
+    if (!target) {
+      setSelectedEmpId('');
+      setEmpMemories([]);
+      return;
+    }
+    if (target !== selectedEmpId) setSelectedEmpId(target);
     apiFetch<{ memories: typeof empMemories }>(`/api/employees/${target}/memories`, ctx)
       .then((r) => setEmpMemories(r.memories))
       .catch(() => undefined);

@@ -1,6 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { PRESET_19_POSITIONS, PRESET_DEPARTMENTS } from '@agenment/shared';
+import {
+  PRESET_19_POSITIONS,
+  PRESET_DEPARTMENTS,
+  formatDepartmentGroupLabel
+} from '@agenment/shared';
 import { pool, withTx } from '../db/pool.js';
 import { requireRoles, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
@@ -51,6 +55,7 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
 
       if (body.bootstrapPreset19) {
         const deptMap = new Map<string, string>();
+        const deptMetaByCode = new Map(PRESET_DEPARTMENTS.map((d) => [d.code, d]));
         for (const d of PRESET_DEPARTMENTS) {
           const dr = await client.query(
             `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
@@ -60,13 +65,15 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
         }
         const empMap = new Map<string, string>();
         for (const p of PRESET_19_POSITIONS) {
+          const dMeta = deptMetaByCode.get(p.departmentCode as (typeof PRESET_DEPARTMENTS)[number]['code'])!;
           const er = await client.query(
-            `INSERT INTO employees (company_id, department_id, code, name, title, role_type, is_human, model_profile, fallback_models, allowed_tools, allowed_doc_scopes, monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,$15) RETURNING id`,
+            `INSERT INTO employees (company_id, department_id, code, name, title, role_type, is_human, model_profile, fallback_models, allowed_tools, allowed_doc_scopes, monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt, omb_group_label)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16) RETURNING id`,
             [
               company.id, deptMap.get(p.departmentCode)!, p.code, p.name, p.title, p.roleType, p.isHuman,
               p.modelProfile, JSON.stringify(p.fallbackModels), JSON.stringify(p.allowedTools),
-              JSON.stringify(p.allowedDocScopes), p.monthlyBudgetUsd, p.sensitiveIsolated, p.deskSlot, p.systemPrompt
+              JSON.stringify(p.allowedDocScopes), p.monthlyBudgetUsd, p.sensitiveIsolated, p.deskSlot,
+              p.systemPrompt, formatDepartmentGroupLabel(dMeta.floorNo, dMeta.name)
             ]
           );
           empMap.set(p.code, er.rows[0].id);
@@ -78,7 +85,7 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
         }
       } else {
         await client.query(
-          `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1, 'executive', '决策层', 6, 1)`,
+          `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1, 'executive', '决策层', 1, 1)`,
           [company.id]
         );
       }

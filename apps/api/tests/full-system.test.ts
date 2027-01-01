@@ -706,3 +706,192 @@ test('9. 项目管理域、工单项目归属与三维大楼 19 人全编制透�
   const floorDeskSum = (snap.floors as Array<{ desks: unknown[] }>).reduce((acc, f) => acc + f.desks.length, 0);
   assert.equal(floorDeskSum, 19);
 });
+
+test('10. 多公司楼层连续性、空间角色解耦、工位与会议楼层不变量校验', async () => {
+  const subHeaders = { 'x-company-id': secondaryCompanyId };
+
+  // 10.1 Independent subsidiary (2 floors) must strictly use contiguous 1F/2F and role-based spaceRole
+  const subSnapRes = await app.inject({ method: 'GET', url: '/api/building/snapshot', headers: subHeaders });
+  assert.equal(subSnapRes.statusCode, 200);
+  const subSnap = subSnapRes.json();
+  const subFloorsAsc = [...(subSnap.floors as Array<{
+    floorNo: number;
+    departmentCode: string;
+    departmentName: string;
+    spaceRole: string;
+    desks: Array<{ code: string; floorNo: number; deskSlot: string }>;
+  }>)].sort((a, b) => a.floorNo - b.floorNo);
+
+  assert.deepEqual(subFloorsAsc.map((f) => f.floorNo), [1, 2]);
+  assert.equal(subFloorsAsc[0].departmentCode, 'ops');
+  assert.equal(subFloorsAsc[0].spaceRole, 'ops');
+  assert.equal(subFloorsAsc[0].desks[0].deskSlot, '1F-A1');
+  assert.equal(subFloorsAsc[1].departmentCode, 'executive');
+  assert.equal(subFloorsAsc[1].spaceRole, 'executive');
+  assert.equal(subFloorsAsc[1].desks[0].deskSlot, '2F-A1');
+  assert.equal(subSnap.summary.floorCount, 2);
+  assert.equal(subSnap.summary.humanEmployees, 1);
+  assert.equal(subSnap.summary.aiEmployees, 1);
+
+  // 10.2 Meeting in 2-floor subsidiary rejects non-existent 6F and auto-resolves real floor when omitted
+  const subEmps = (await app.inject({ method: 'GET', url: '/api/employees', headers: subHeaders })).json()
+    .employees as Array<{ id: string }>;
+  const badMeeting = await app.inject({
+    method: 'POST',
+    url: '/api/building/meetings',
+    headers: subHeaders,
+    payload: {
+      topic: '非法高楼层会议测试',
+      floorNo: 6,
+      participantIds: subEmps.map((e) => e.id)
+    }
+  });
+  assert.equal(badMeeting.statusCode, 400);
+  assert.equal(badMeeting.json().error, 'invalid_meeting_floor');
+
+  const autoMeeting = await app.inject({
+    method: 'POST',
+    url: '/api/building/meetings',
+    headers: subHeaders,
+    payload: {
+      topic: '子公司自动定位会议测试',
+      participantIds: subEmps.map((e) => e.id)
+    }
+  });
+  assert.equal(autoMeeting.statusCode, 201);
+  assert.equal(autoMeeting.json().meeting.floor_no, 2);
+  await app.inject({
+    method: 'POST',
+    url: `/api/building/meetings/${autoMeeting.json().meeting.id}/end`,
+    headers: subHeaders
+  });
+
+  // 10.3 Minimal company starts at 1F (never 6F), rejects floor skipping & duplicate floors, derives deskSlot from dept floor
+  const minSlug = `mini-co-${Date.now().toString().slice(-5)}`;
+  const createdCo = await app.inject({
+    method: 'POST',
+    url: '/api/companies',
+    headers: h(),
+    payload: { slug: minSlug, name: '单层精简试验公司', bootstrapPreset19: false }
+  });
+  assert.equal(createdCo.statusCode, 201);
+  const minCoId = createdCo.json().company.id as string;
+  const minHeaders = { 'x-company-id': minCoId, 'x-actor-role': 'boss' };
+
+  const minDepts1 = (await app.inject({ method: 'GET', url: '/api/departments', headers: minHeaders })).json()
+    .departments as Array<{ id: string; floor_no: number; space_role: string }>;
+  assert.equal(minDepts1.length, 1);
+  assert.equal(minDepts1[0].floor_no, 1);
+  assert.equal(minDepts1[0].space_role, 'executive');
+
+  // Trying to skip from 1F straight to 6F -> 400 floor_out_of_sequence
+  const skipFloor = await app.inject({
+    method: 'POST',
+    url: '/api/departments',
+    headers: minHeaders,
+    payload: { code: 'ops', name: '算力运维部', floorNo: 6 }
+  });
+  assert.equal(skipFloor.statusCode, 400);
+  assert.equal(skipFloor.json().error, 'floor_out_of_sequence');
+
+  // Trying to occupy existing 1F -> 409 floor_already_occupied
+  const dupFloor = await app.inject({
+    method: 'POST',
+    url: '/api/departments',
+    headers: minHeaders,
+    payload: { code: 'ops', name: '算力运维部', floorNo: 1 }
+  });
+  assert.equal(dupFloor.statusCode, 409);
+  assert.equal(dupFloor.json().error, 'floor_already_occupied');
+
+  // Omitting floorNo auto-assigns contiguous 2F
+  const nextDept = await app.inject({
+    method: 'POST',
+    url: '/api/departments',
+    headers: minHeaders,
+    payload: { code: 'ops', name: '算力运维部' }
+  });
+  assert.equal(nextDept.statusCode, 201);
+  assert.equal(nextDept.json().department.floor_no, 2);
+  const dept2Id = nextDept.json().department.id as string;
+
+  // Hiring employee into 2F automatically generates 2F-A1 desk_slot & 2F-算力运维部 group label
+  const hired = await app.inject({
+    method: 'POST',
+    url: '/api/employees',
+    headers: minHeaders,
+    payload: {
+      departmentId: dept2Id,
+      code: 'MIN-001',
+      name: '林岳',
+      title: '运维专员',
+      roleType: 'worker'
+    }
+  });
+  assert.equal(hired.statusCode, 201);
+  assert.equal(hired.json().employee.desk_slot, '2F-A1');
+  assert.equal(hired.json().employee.omb_group_label, '2F-算力运维部');
+
+  // Mismatched explicit deskSlot (6F-B1 in 2F dept) -> 400 desk_slot_floor_mismatch
+  const badSlot = await app.inject({
+    method: 'POST',
+    url: '/api/employees',
+    headers: minHeaders,
+    payload: {
+      departmentId: dept2Id,
+      code: 'MIN-002',
+      name: '越层工位测试员',
+      title: '运维专员',
+      roleType: 'worker',
+      deskSlot: '6F-B1'
+    }
+  });
+  assert.equal(badSlot.statusCode, 400);
+  assert.equal(badSlot.json().error, 'desk_slot_floor_mismatch');
+
+  // Template clone into 2F automatically derives 2F-A2 and rejects cross-company department mismatch
+  const tpls = (await app.inject({ method: 'GET', url: '/api/templates', headers: h() })).json()
+    .templates as Array<{ id: string }>;
+  const hqDepts = (await app.inject({ method: 'GET', url: '/api/departments', headers: h() })).json()
+    .departments as Array<{ id: string }>;
+
+  const crossMismatch = await app.inject({
+    method: 'POST',
+    url: `/api/templates/${tpls[0].id}/clone`,
+    headers: h(),
+    payload: {
+      targetCompanyId: minCoId,
+      targetDepartmentId: hqDepts[0].id,
+      code: 'MIN-BAD-01',
+      name: '跨公司错配部门'
+    }
+  });
+  assert.equal(crossMismatch.statusCode, 404);
+  assert.equal(crossMismatch.json().error, 'department_not_found');
+
+  const clonedMin = await app.inject({
+    method: 'POST',
+    url: `/api/templates/${tpls[0].id}/clone`,
+    headers: h(),
+    payload: {
+      targetCompanyId: minCoId,
+      targetDepartmentId: dept2Id,
+      code: 'MIN-003',
+      name: '二楼克隆运维'
+    }
+  });
+  assert.equal(clonedMin.statusCode, 201);
+  assert.equal(clonedMin.json().employee.desk_slot, '2F-A2');
+  assert.equal(clonedMin.json().employee.omb_group_label, '2F-算力运维部');
+
+  // Clean up ephemeral test company inside a controlled transaction
+  const cleanupClient = await poolRef.connect();
+  try {
+    await cleanupClient.query('BEGIN');
+    await cleanupClient.query(`SET LOCAL agenment.allow_restore = 'on'`);
+    await cleanupClient.query(`DELETE FROM companies WHERE id = $1`, [minCoId]);
+    await cleanupClient.query('COMMIT');
+  } finally {
+    cleanupClient.release();
+  }
+});

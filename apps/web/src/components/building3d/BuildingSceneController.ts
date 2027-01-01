@@ -7,10 +7,14 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import {
   BUILDING_DIMS,
-  FLOOR_THEMES,
   LIGHTING_PRESETS,
   STATE_VISUALS,
+  resolveFloorSpaceRole,
+  resolveFloorTheme,
+  resolveMeetingFloor,
+  type BuildingMeetingScope,
   type CameraProjectionMode,
+  type FloorSpaceRole,
   type FloorTheme,
   type LightingMode
 } from './constants';
@@ -39,7 +43,7 @@ import {
 import type { BuildingDesk, BuildingSnapshot } from '../Building3DView';
 
 export type DragMode = 'orbit' | 'pan';
-export type MeetingScope = 'executive' | 'floor' | 'workorder';
+export type MeetingScope = BuildingMeetingScope;
 
 export interface ActiveMeetingState {
   meetingId?: string;
@@ -175,6 +179,18 @@ export class BuildingSceneController {
     number,
     { mat: THREE.MeshStandardMaterial; theme: FloorTheme; key: string }
   >();
+  private floorStackIndex = new Map<number, number>();
+  private floorMetaByNo = new Map<
+    number,
+    {
+      floorNo: number;
+      stackIdx: number;
+      departmentCode: string;
+      departmentName: string;
+      spaceRole: FloorSpaceRole;
+      theme: FloorTheme;
+    }
+  >();
   private floorLights: THREE.PointLight[] = [];
   private interactionFlows: InteractionFlowVisual[] = [];
   private peerLookMap = new Map<string, THREE.Vector3>();
@@ -203,9 +219,9 @@ export class BuildingSceneController {
   private streetLampLights: THREE.PointLight[] = [];
   private streetLampBulbMats: THREE.MeshStandardMaterial[] = [];
   private stars: THREE.Points | null = null;
-  private gateTicketMesh: THREE.Object3D | null = null;
-  private holoChartMesh: THREE.Object3D | null = null;
-  private companionRobotGroup: THREE.Object3D | null = null;
+  private gateTicketMeshes: THREE.Object3D[] = [];
+  private holoChartMeshes: THREE.Object3D[] = [];
+  private companionRobotGroups: THREE.Object3D[] = [];
 
   private currentSnapshot: BuildingSnapshot | null = null;
   private currentCompanyId = '';
@@ -344,16 +360,64 @@ export class BuildingSceneController {
     return { slabW, slabD, floorH, baseY, roofY, topWithSignY, totalHeight, centerY };
   }
 
+  private getFloorStackIdx(floorNo: number): number {
+    const mapped = this.floorStackIndex.get(floorNo);
+    if (mapped !== undefined) return mapped;
+    return Math.max(0, Math.min(this.floorCount - 1, floorNo - 1));
+  }
+
   private getFloorSurfaceY(floorNo: number): number {
-    return BUILDING_DIMS.baseY + (floorNo - 1) * BUILDING_DIMS.floorH + BUILDING_DIMS.slabThickness;
+    return (
+      BUILDING_DIMS.baseY +
+      this.getFloorStackIdx(floorNo) * BUILDING_DIMS.floorH +
+      BUILDING_DIMS.slabThickness
+    );
+  }
+
+  private getFloorNoFromWorldY(worldY: number): number {
+    const approxStackIdx = Math.max(
+      0,
+      Math.min(
+        this.floorCount - 1,
+        Math.round((worldY - BUILDING_DIMS.baseY) / BUILDING_DIMS.floorH)
+      )
+    );
+    for (const [fNo, sIdx] of this.floorStackIndex.entries()) {
+      if (sIdx === approxStackIdx) return fNo;
+    }
+    return approxStackIdx + 1;
+  }
+
+  private getFloorSpaceRole(floorNo: number): FloorSpaceRole {
+    return this.floorMetaByNo.get(floorNo)?.spaceRole ?? 'general';
   }
 
   private getFloorAisleZ(floorNo: number): number {
-    if (floorNo === 3) return -0.25; // open center corridor between back & front rows
-    if (floorNo === 6) return 0.55; // aisle between rear executive desks & front conference table
-    if (floorNo === 5) return 1.85; // open front aisle clear of left desks & right pipeline
-    if (floorNo === 1) return 2.25; // front lobby hall
-    return 1.55; // generous open front walkway on 2F & 4F
+    const role = this.getFloorSpaceRole(floorNo);
+    if (role === 'tech' || role === 'ops') return -0.25; // open center corridor between back & front rows
+    if (role === 'executive') return 0.55; // aisle between rear executive desks & front conference table
+    if (role === 'delivery') return 1.85; // open front aisle clear of left desks & right pipeline
+    if (role === 'lobby') return 2.25; // front lobby hall
+    return 1.55; // generous open front walkway on research / admin / general floors
+  }
+
+  private getMeetingZone(floorNo: number): {
+    centerX: number;
+    centerZ: number;
+    radiusX: number;
+    radiusZ: number;
+  } {
+    const role = this.getFloorSpaceRole(floorNo);
+    if (role === 'executive') {
+      return { centerX: 0, centerZ: 2.15, radiusX: 2.55, radiusZ: 1.45 };
+    }
+    if (role === 'delivery') {
+      return { centerX: -1.4, centerZ: 1.85, radiusX: 2.1, radiusZ: 1.3 };
+    }
+    if (role === 'tech' || role === 'ops') {
+      return { centerX: 0, centerZ: -0.25, radiusX: 2.1, radiusZ: 1.3 };
+    }
+    return { centerX: 0, centerZ: 1.65, radiusX: 2.1, radiusZ: 1.3 };
   }
 
   private computeFittedDistance(marginFactor = 1.15, azimuthRad = 0.26): number {
@@ -618,35 +682,31 @@ export class BuildingSceneController {
     const allDesks = this.currentSnapshot.floors.flatMap((f) => f.desks);
     const activeDesks = allDesks.filter((d) => !d.isStale);
 
-    let targetFloorNo = 6;
+    const targetFloorObj = resolveMeetingFloor(this.currentSnapshot.floors, scope, currentFloorNo);
+    if (!targetFloorObj) return;
+    const targetFloorNo = targetFloorObj.floorNo;
+
     let attendees: BuildingDesk[] = [];
-    let defaultTopic = '全公司高管周度调度会';
+    let defaultTopic = `${targetFloorNo}F ${targetFloorObj.departmentName} 协调会`;
 
     if (scope === 'executive') {
-      targetFloorNo = 6;
       defaultTopic = '全公司高管调度与卡点拍板会';
       const executives = activeDesks.filter(
-        (d) => d.floorNo === 6 || d.roleType === 'manager' || d.roleType === 'boss'
+        (d) => d.floorNo === targetFloorNo || d.roleType === 'manager' || d.roleType === 'boss'
       );
       attendees = executives.slice(0, 7);
     } else if (scope === 'workorder') {
-      targetFloorNo = 5;
       defaultTopic = '在办工单异岗检查联合评审会';
       const ids = new Set<string>();
       for (const d of activeDesks) {
-        if (d.floorNo === 5) ids.add(d.employeeId);
+        if (d.floorNo === targetFloorNo) ids.add(d.employeeId);
         if (d.activeWorkOrder?.assignee_id) ids.add(d.activeWorkOrder.assignee_id);
         if (d.activeWorkOrder?.reviewer_id) ids.add(d.activeWorkOrder.reviewer_id);
         if (d.visualState === 'stuck_escalated') ids.add(d.employeeId);
       }
       attendees = activeDesks.filter((d) => ids.has(d.employeeId)).slice(0, 6);
     } else {
-      targetFloorNo =
-        currentFloorNo && this.currentSnapshot.floors.some((f) => f.floorNo === currentFloorNo)
-          ? currentFloorNo
-          : 3;
-      const floorObj = this.currentSnapshot.floors.find((f) => f.floorNo === targetFloorNo);
-      defaultTopic = `${floorObj?.floorNo || 3}F ${floorObj?.departmentName || '技术部'} 站立碰头会`;
+      defaultTopic = `${targetFloorObj.floorNo}F ${targetFloorObj.departmentName} 站立碰头会`;
       attendees = activeDesks.filter((d) => d.floorNo === targetFloorNo);
     }
 
@@ -654,18 +714,12 @@ export class BuildingSceneController {
       attendees = activeDesks.slice(0, Math.min(5, activeDesks.length));
     }
 
-    const floorObj = this.currentSnapshot.floors.find((f) => f.floorNo === targetFloorNo);
-    const floorName = floorObj?.departmentName || `${targetFloorNo}F`;
+    const floorName = targetFloorObj.departmentName || `${targetFloorNo}F`;
     const title = customTopic?.trim() || defaultTopic;
     const floorY = this.getFloorSurfaceY(targetFloorNo);
 
-    // Meeting gather spot (6F uses Executive Conference Table center; 5F left-front clear of pipeline!)
-    const centerX = targetFloorNo === 5 ? -1.4 : 0;
-    const centerZ =
-      targetFloorNo === 6 ? 2.15 : targetFloorNo === 3 ? -0.25 : targetFloorNo === 5 ? 1.85 : 1.65;
+    const { centerX, centerZ, radiusX, radiusZ } = this.getMeetingZone(targetFloorNo);
     const centerPos = new THREE.Vector3(centerX, floorY, centerZ);
-    const radiusX = targetFloorNo === 6 ? 2.55 : 2.1;
-    const radiusZ = targetFloorNo === 6 ? 1.45 : 1.3;
 
     // Show luminous meeting circle on the floor
     if (this.meetingHalo) {
@@ -708,10 +762,7 @@ export class BuildingSceneController {
         floorY,
         centerZ + Math.sin(angle) * radiusZ
       );
-      const currentFloor = Math.max(
-        1,
-        Math.round((h.actorRoot.position.y - BUILDING_DIMS.baseY) / BUILDING_DIMS.floorH) + 1
-      );
+      const currentFloor = this.getFloorNoFromWorldY(h.actorRoot.position.y);
       const { waypoints, usesElevator } = this.buildWalkPath(
         h.actorRoot.position,
         currentFloor,
@@ -727,7 +778,7 @@ export class BuildingSceneController {
     });
 
     // Generate contextual real-data speaking lines from live company snapshot
-    const themeHex = FLOOR_THEMES[targetFloorNo]?.fasciaHex || '#f59e0b';
+    const themeHex = this.floorMetaByNo.get(targetFloorNo)?.theme.fasciaHex || '#f59e0b';
     const script: MeetingScriptLine[] = attendees.map((d) => {
       let text = `${d.departmentName}工位运转正常，待命接活`;
       if (d.roleType === 'boss') {
@@ -808,10 +859,7 @@ export class BuildingSceneController {
     const nav = this.navStates.get(employeeId);
     if (!h || !nav) return;
 
-    const currentFloor = Math.max(
-      1,
-      Math.round((h.actorRoot.position.y - BUILDING_DIMS.baseY) / BUILDING_DIMS.floorH) + 1
-    );
+    const currentFloor = this.getFloorNoFromWorldY(h.actorRoot.position.y);
     const { waypoints, usesElevator } = this.buildWalkPath(
       h.actorRoot.position,
       currentFloor,
@@ -881,20 +929,23 @@ export class BuildingSceneController {
       }
     }
 
-    // 3. Project team syncs & natural same-floor collaboration across 6F, 5F, 4F, 3F, 2F
+    // 3. Project team syncs & natural same-floor collaboration keyed by functional spaceRole (never hardcoded floorNo!)
     for (const floor of snapshot.floors) {
       const active = floor.desks.filter((d) => !d.isStale);
       if (active.length < 2) continue;
+      const spaceRole =
+        floor.spaceRole ?? resolveFloorSpaceRole(floor.departmentCode, floor.departmentName);
       const floorPrj = (floor.projects || [])[0];
       const prjName = floorPrj ? floorPrj.name.slice(0, 7) : '在办项目';
-      const prjHex = floorPrj?.color || FLOOR_THEMES[floor.floorNo]?.fasciaHex || '#38bdf8';
+      const prjHex =
+        floorPrj?.color || this.floorMetaByNo.get(floor.floorNo)?.theme.fasciaHex || '#38bdf8';
 
-      if (floor.floorNo === 6) {
+      if (spaceRole === 'executive') {
         this.chatSchedule.push({
           visitorId: active[1].employeeId,
           hostId: active[0].employeeId,
-          visitorFloorNo: 6,
-          hostFloorNo: 6,
+          visitorFloorNo: floor.floorNo,
+          hostFloorNo: floor.floorNo,
           visitorLine: `汇报「${prjName}」进度与预算占用`,
           hostLine: '盯紧四道闸门，对外动作走批准线',
           accentHex: '#f59e0b'
@@ -903,50 +954,53 @@ export class BuildingSceneController {
           this.chatSchedule.push({
             visitorId: active[2].employeeId,
             hostId: active[0].employeeId,
-            visitorFloorNo: 6,
-            hostFloorNo: 6,
+            visitorFloorNo: floor.floorNo,
+            hostFloorNo: floor.floorNo,
             visitorLine: '复核对外方案文档合规与审批风险',
             hostLine: '已确认风险可控，按批准线推进',
             accentHex: '#fbbf24'
           });
         }
-      } else if (floor.floorNo === 5) {
+      } else if (spaceRole === 'delivery') {
         this.chatSchedule.push({
           visitorId: active[0].employeeId,
           hostId: active[1].employeeId,
-          visitorFloorNo: 5,
-          hostFloorNo: 5,
+          visitorFloorNo: floor.floorNo,
+          hostFloorNo: floor.floorNo,
           visitorLine: `对齐「${prjName}」四道质量闸门排期`,
           hostLine: '单元测试与 Diff 复核队列已排满',
           accentHex: '#a855f7'
         });
-      } else if (floor.floorNo === 4 && active.length >= 4) {
+      } else if (spaceRole === 'research' && active.length >= 2) {
         this.chatSchedule.push({
           visitorId: active[1].employeeId,
           hostId: active[0].employeeId,
-          visitorFloorNo: 4,
-          hostFloorNo: 4,
+          visitorFloorNo: floor.floorNo,
+          hostFloorNo: floor.floorNo,
           visitorLine: '刚整理完算法基准最新实测对比',
           hostLine: '好，标明官方与实测双栏进交付库',
           accentHex: '#10e898'
         });
-      } else if (floor.floorNo === 3 && active.length >= 4) {
+      } else if ((spaceRole === 'tech' || spaceRole === 'ops') && active.length >= 2) {
         const prj2 = projectsById.get(active[1].projects?.[0]?.id || '');
         this.chatSchedule.push({
           visitorId: active[1].employeeId,
           hostId: active[0].employeeId,
-          visitorFloorNo: 3,
-          hostFloorNo: 3,
-          visitorLine: `同步「${prj2?.name.slice(0, 7) || prjName}」架构联调进展`,
+          visitorFloorNo: floor.floorNo,
+          hostFloorNo: floor.floorNo,
+          visitorLine:
+            spaceRole === 'ops'
+              ? `同步「${prj2?.name.slice(0, 7) || prjName}」算力节点巡检进展`
+              : `同步「${prj2?.name.slice(0, 7) || prjName}」架构联调进展`,
           hostLine: '继续推进，提审前跑通四道质量闸门',
           accentHex: prjHex
         });
-      } else if (floor.floorNo === 2) {
+      } else if (spaceRole === 'admin') {
         this.chatSchedule.push({
           visitorId: active[1].employeeId,
           hostId: active[0].employeeId,
-          visitorFloorNo: 2,
-          hostFloorNo: 2,
+          visitorFloorNo: floor.floorNo,
+          hostFloorNo: floor.floorNo,
           visitorLine: '核对各项目本月实采 Token 成本账',
           hostLine: '预算均在红线内，周报按项目分节',
           accentHex: '#38bdf8'
@@ -1409,19 +1463,19 @@ export class BuildingSceneController {
       }
     }
 
-    // Living motion on signature props (5F 4-gate ticket, 6F hologram & companion robot)
-    if (this.gateTicketMesh) {
+    // Living motion on signature props across any floor role (delivery 4-gate ticket, executive hologram & companion robot)
+    for (const ticket of this.gateTicketMeshes) {
       const p = (elapsedSec * 0.2) % 1;
-      this.gateTicketMesh.position.x = -2.1 + p * 4.2;
-      this.gateTicketMesh.position.y = 0.62 + Math.sin(elapsedSec * 5.2) * 0.035;
-      this.gateTicketMesh.rotation.y = Math.sin(elapsedSec * 2.4) * 0.18;
+      ticket.position.x = -2.1 + p * 4.2;
+      ticket.position.y = 0.62 + Math.sin(elapsedSec * 5.2) * 0.035;
+      ticket.rotation.y = Math.sin(elapsedSec * 2.4) * 0.18;
     }
-    if (this.holoChartMesh) {
-      this.holoChartMesh.position.y = 1.18 + Math.sin(elapsedSec * 2.0) * 0.045;
+    for (const holo of this.holoChartMeshes) {
+      holo.position.y = 1.18 + Math.sin(elapsedSec * 2.0) * 0.045;
     }
-    if (this.companionRobotGroup) {
-      this.companionRobotGroup.position.y = Math.sin(elapsedSec * 2.4) * 0.03;
-      this.companionRobotGroup.rotation.y = -0.62 + Math.sin(elapsedSec * 1.1) * 0.16;
+    for (const robot of this.companionRobotGroups) {
+      robot.position.y = Math.sin(elapsedSec * 2.4) * 0.03;
+      robot.rotation.y = -0.62 + Math.sin(elapsedSec * 1.1) * 0.16;
     }
   }
 
@@ -1466,7 +1520,10 @@ export class BuildingSceneController {
       snapshot.company.id,
       snapshot.company.name,
       ...snapshot.floors
-        .map((f) => `${f.floorNo}:${f.departmentName}:${f.desks.map((d) => d.employeeId).join(',')}`)
+        .map(
+          (f) =>
+            `${f.floorNo}:${f.departmentCode}:${f.spaceRole || ''}:${f.departmentName}:${f.desks.map((d) => d.employeeId).join(',')}`
+        )
         .sort()
     ].join('|');
 
@@ -1555,14 +1612,14 @@ export class BuildingSceneController {
   ) {
     if (!this.currentSnapshot) return;
     this.navStates.forEach((_, id) => this.setActorSpeech(id, null));
-    const floorObj = this.currentSnapshot.floors.find((f) => f.floorNo === targetFloorNo);
-    const floorName = floorObj?.departmentName || `${targetFloorNo}F`;
-    const floorY = this.getFloorSurfaceY(targetFloorNo);
-    const centerX = targetFloorNo === 5 ? -1.4 : 0;
-    const centerZ = targetFloorNo === 6 ? 2.15 : targetFloorNo === 3 ? -0.25 : targetFloorNo === 5 ? 1.85 : 1.65;
+    const floorObj =
+      this.currentSnapshot.floors.find((f) => f.floorNo === targetFloorNo) ??
+      resolveMeetingFloor(this.currentSnapshot.floors, 'executive');
+    const resolvedFloorNo = floorObj?.floorNo ?? targetFloorNo;
+    const floorName = floorObj?.departmentName || `${resolvedFloorNo}F`;
+    const floorY = this.getFloorSurfaceY(resolvedFloorNo);
+    const { centerX, centerZ, radiusX, radiusZ } = this.getMeetingZone(resolvedFloorNo);
     const centerPos = new THREE.Vector3(centerX, floorY, centerZ);
-    const radiusX = targetFloorNo === 6 ? 2.55 : 2.1;
-    const radiusZ = targetFloorNo === 6 ? 1.45 : 1.3;
 
     if (this.meetingHalo) {
       this.buildingRoot.remove(this.meetingHalo);
@@ -1591,8 +1648,13 @@ export class BuildingSceneController {
       if (!h || !nav) return;
       const angle = (idx / attendees.length) * Math.PI * 2 - Math.PI / 2;
       const dest = new THREE.Vector3(centerX + Math.cos(angle) * radiusX, floorY, centerZ + Math.sin(angle) * radiusZ);
-      const currentFloor = Math.max(1, Math.round((h.actorRoot.position.y - BUILDING_DIMS.baseY) / BUILDING_DIMS.floorH) + 1);
-      const { waypoints, usesElevator } = this.buildWalkPath(h.actorRoot.position, currentFloor, dest, targetFloorNo);
+      const currentFloor = this.getFloorNoFromWorldY(h.actorRoot.position.y);
+      const { waypoints, usesElevator } = this.buildWalkPath(
+        h.actorRoot.position,
+        currentFloor,
+        dest,
+        resolvedFloorNo
+      );
       nav.mode = 'walking';
       nav.waypoints = waypoints;
       nav.waypointIdx = 0;
@@ -1601,7 +1663,8 @@ export class BuildingSceneController {
       nav.usingElevator = usesElevator;
     });
 
-    const themeHex = FLOOR_THEMES[targetFloorNo]?.fasciaHex || '#f59e0b';
+    const resolvedRole = this.getFloorSpaceRole(resolvedFloorNo);
+    const themeHex = this.floorMetaByNo.get(resolvedFloorNo)?.theme.fasciaHex || '#f59e0b';
     const script: MeetingScriptLine[] =
       transcript.length > 0
         ? transcript.map((t, i) => {
@@ -1625,9 +1688,9 @@ export class BuildingSceneController {
     const nowSec = (performance.now() - this.startTime) / 1000;
     this.activeMeeting = {
       meetingId,
-      scope: targetFloorNo === 6 ? 'executive' : targetFloorNo === 5 ? 'workorder' : 'floor',
+      scope: resolvedRole === 'executive' ? 'executive' : resolvedRole === 'delivery' ? 'workorder' : 'floor',
       title,
-      floorNo: targetFloorNo,
+      floorNo: resolvedFloorNo,
       floorName,
       attendeeIds: attendees.map((a) => a.employeeId),
       attendeeNames: attendees.map((a) => a.name),
@@ -1641,7 +1704,7 @@ export class BuildingSceneController {
       meetingId,
       scope: this.activeMeeting.scope,
       title,
-      floorNo: targetFloorNo,
+      floorNo: resolvedFloorNo,
       floorName,
       attendeeIds: this.activeMeeting.attendeeIds,
       attendeeNames: this.activeMeeting.attendeeNames,
@@ -1680,12 +1743,14 @@ export class BuildingSceneController {
     this.navStates.clear();
     this.floorPlaqueMats.clear();
     this.floorWallBoardMats.clear();
+    this.floorStackIndex.clear();
+    this.floorMetaByNo.clear();
     this.floorLights = [];
     this.meetingHalo = null;
     this.elevatorCab = null;
-    this.gateTicketMesh = null;
-    this.holoChartMesh = null;
-    this.companionRobotGroup = null;
+    this.gateTicketMeshes = [];
+    this.holoChartMeshes = [];
+    this.companionRobotGroups = [];
   }
 
   private rebuildInteractions(snapshot: BuildingSnapshot) {
@@ -1694,7 +1759,10 @@ export class BuildingSceneController {
     this.peerLookMap.clear();
 
     const allDesks = snapshot.floors.flatMap((f) => f.desks);
-    const boss = allDesks.find((d) => d.roleType === 'boss') || allDesks.find((d) => d.floorNo === 6);
+    const execFloor = resolveMeetingFloor(snapshot.floors, 'executive');
+    const boss =
+      allDesks.find((d) => d.roleType === 'boss') ||
+      (execFloor ? allDesks.find((d) => d.floorNo === execFloor.floorNo) : undefined);
     const managerByDept = new Map<string, BuildingDesk>();
     for (const d of allDesks) {
       if (d.roleType === 'manager' && !managerByDept.has(d.departmentId)) {
@@ -1874,7 +1942,12 @@ export class BuildingSceneController {
         const needsBoss = desk.statusLabel.includes('permission') || desk.roleType === 'boss';
         const target = needsBoss
           ? desk.roleType === 'boss'
-            ? allDesks.find((d) => d.floorNo === 6 && d.roleType === 'manager')
+            ? allDesks.find(
+                (d) =>
+                  d.employeeId !== desk.employeeId &&
+                  d.floorNo === desk.floorNo &&
+                  d.roleType === 'manager'
+              )
             : boss
           : managerByDept.get(desk.departmentId) || boss;
 
@@ -1897,11 +1970,13 @@ export class BuildingSceneController {
     }
 
     for (const floor of snapshot.floors) {
+      const spaceRole =
+        floor.spaceRole ?? resolveFloorSpaceRole(floor.departmentCode, floor.departmentName);
       const mgr = floor.desks.find((d) => d.roleType === 'manager' && !d.isStale);
       const mate = floor.desks.find(
         (d) => d.employeeId !== mgr?.employeeId && !d.isStale && d.visualState === 'idle'
       );
-      if (mgr && mate && (floor.floorNo === 5 || floor.floorNo === 2)) {
+      if (mgr && mate && (spaceRole === 'delivery' || spaceRole === 'admin')) {
         addFlow(mgr.employeeId, mate.employeeId, 0x38bdf8, '#38bdf8', null, 0.18, 0.05);
       }
     }
@@ -1965,26 +2040,35 @@ export class BuildingSceneController {
       this.buildingRoot.add(m);
     }
 
-    // Panoramic glass elevator shaft on the right side (employees ride this between floors for meetings!)
-    const elev = createPanoramicElevator(totalH, baseY);
-    this.buildingRoot.add(elev.group);
-    this.elevatorCab = elev.cab;
-    this.elevatorShaftX = elev.shaftX;
-    this.elevatorShaftZ = elev.shaftZ;
+    // Panoramic glass elevator shaft on the right side (multi-floor buildings only)
+    if (floorCount > 1) {
+      const elev = createPanoramicElevator(totalH, baseY);
+      this.buildingRoot.add(elev.group);
+      this.elevatorCab = elev.cab;
+      this.elevatorShaftX = elev.shaftX;
+      this.elevatorShaftZ = elev.shaftZ;
+    }
 
-    // 1F glass entrance canopy
-    const canopy = new THREE.Mesh(
-      new THREE.BoxGeometry(4.8, 0.08, 1.5),
-      new THREE.MeshPhysicalMaterial({
-        color: 0xdbeafe,
-        transparent: true,
-        opacity: 0.42,
-        roughness: 0.12,
-        metalness: 0.3
-      })
-    );
-    canopy.position.set(0, baseY + floorH - 0.24, slabD / 2 + 0.74);
-    this.buildingRoot.add(canopy);
+    // Ground-floor glass entrance canopy (only when the ground floor is a reception lobby)
+    const groundFloor = sortedFloors[0];
+    const groundSpaceRole = groundFloor
+      ? (groundFloor.spaceRole ??
+          resolveFloorSpaceRole(groundFloor.departmentCode, groundFloor.departmentName))
+      : 'general';
+    if (groundSpaceRole === 'lobby') {
+      const canopy = new THREE.Mesh(
+        new THREE.BoxGeometry(4.8, 0.08, 1.5),
+        new THREE.MeshPhysicalMaterial({
+          color: 0xdbeafe,
+          transparent: true,
+          opacity: 0.42,
+          roughness: 0.12,
+          metalness: 0.3
+        })
+      );
+      canopy.position.set(0, baseY + floorH - 0.24, slabD / 2 + 0.74);
+      this.buildingRoot.add(canopy);
+    }
 
     // Subtle reflective glass facade panels
     const glassMat = new THREE.MeshPhysicalMaterial({
@@ -2010,7 +2094,18 @@ export class BuildingSceneController {
     let globalOutfitIdx = 0;
 
     sortedFloors.forEach((floor, idx) => {
-      const theme = FLOOR_THEMES[floor.floorNo] || FLOOR_THEMES[((floor.floorNo - 1) % 6) + 1];
+      const theme = resolveFloorTheme(floor, snapshot.company.name);
+      const spaceRole = theme.spaceRole;
+      this.floorStackIndex.set(floor.floorNo, idx);
+      this.floorMetaByNo.set(floor.floorNo, {
+        floorNo: floor.floorNo,
+        stackIdx: idx,
+        departmentCode: floor.departmentCode,
+        departmentName: floor.departmentName,
+        spaceRole,
+        theme
+      });
+
       const yBase = baseY + idx * floorH;
       const floorGroup = new THREE.Group();
       floorGroup.position.y = yBase;
@@ -2078,12 +2173,12 @@ export class BuildingSceneController {
         theme,
         key: JSON.stringify(floor.projects || [])
       });
-      if (floor.floorNo === 5) {
-        this.gateTicketMesh = decor.getObjectByName('gate-pipeline-ticket') || null;
-      } else if (floor.floorNo === 6) {
-        this.holoChartMesh = decor.getObjectByName('holo-chart-panel') || null;
-        this.companionRobotGroup = decor.getObjectByName('companion-robot') || null;
-      }
+      const gateTicket = decor.getObjectByName('gate-pipeline-ticket');
+      if (gateTicket) this.gateTicketMeshes.push(gateTicket);
+      const holoChart = decor.getObjectByName('holo-chart-panel');
+      if (holoChart) this.holoChartMeshes.push(holoChart);
+      const companionRobot = decor.getObjectByName('companion-robot');
+      if (companionRobot) this.companionRobotGroups.push(companionRobot);
 
       // Dual warm golden tungsten interior point lights per floor
       const pLightBase = LIGHTING_PRESETS[this.lightingMode].interiorLightIntensity;
@@ -2119,10 +2214,10 @@ export class BuildingSceneController {
       this.pickables.push(plaque);
 
       // Workstations + independent walking/seated actors
-      const slots = computeFloorDeskSlots(floor.floorNo, floor.desks.length);
+      const slots = computeFloorDeskSlots(spaceRole, floor.desks.length);
       floor.desks.forEach((desk, dIdx) => {
         const slot = slots[dIdx] || { x: 0, z: 0.5, rotY: 0 };
-        const isReception = floor.floorNo === 1 && dIdx === 0;
+        const isReception = spaceRole === 'lobby' && dIdx === 0;
         const seatWorldPos = new THREE.Vector3(slot.x - 0.08, yBase + slabThickness, slot.z - 0.28);
 
         const unit = createWorkstationUnit({
@@ -2131,6 +2226,7 @@ export class BuildingSceneController {
           name: desk.name,
           title: desk.title,
           floorNo: floor.floorNo,
+          spaceRole,
           roleType: desk.roleType,
           isHuman: desk.isHuman,
           sensitiveIsolated: desk.sensitiveIsolated,
@@ -2179,7 +2275,7 @@ export class BuildingSceneController {
           })
         );
         tagSprite.scale.set(1.82, 0.455, 1);
-        tagSprite.position.set(0, unit.rig.standingDefault ? 2.12 : 1.98, 0);
+        tagSprite.position.set(0, unit.rig.standingDefault ? 2.02 : 1.82, 0);
         tagSprite.renderOrder = 10;
         tagSprite.visible = this.showLabels;
         unit.actorRoot.add(tagSprite);
@@ -2654,7 +2750,8 @@ export class BuildingSceneController {
 
   public focusFloor(floorNo: number) {
     const { baseY, floorH, centerY } = this.getBuildingMetrics();
-    const rawFloorY = baseY + (floorNo - 1) * floorH + floorH * 0.46;
+    const stackIdx = this.getFloorStackIdx(floorNo);
+    const rawFloorY = baseY + stackIdx * floorH + floorH * 0.46;
     const lookY = THREE.MathUtils.clamp(rawFloorY, Math.min(rawFloorY + 1.2, centerY), rawFloorY);
 
     const vFov = THREE.MathUtils.degToRad(this.camera.fov);

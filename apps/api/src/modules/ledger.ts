@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import type { VisualDeskState } from '@agenment/shared';
+import { resolveFloorSpaceRole, type VisualDeskState } from '@agenment/shared';
 import { pool } from '../db/pool.js';
 import { resolveContext } from '../lib/auth.js';
 import { fetchCompanyProjects } from './projects.js';
@@ -80,7 +80,7 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
       pool.query(
         `SELECT e.id, e.code, e.name, e.title, e.role_type, e.is_human, e.department_id,
                 e.model_profile, e.desk_slot, e.monthly_budget_usd::float, e.sensitive_isolated,
-                d.floor_no, d.name AS department_name
+                d.floor_no, d.code AS department_code, d.name AS department_name
          FROM employees e
          JOIN departments d ON d.id = e.department_id
          WHERE e.company_id = $1 AND e.active = TRUE
@@ -199,8 +199,10 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
         roleType: emp.role_type,
         isHuman: emp.is_human,
         departmentId: emp.department_id,
+        departmentCode: emp.department_code,
         departmentName: emp.department_name,
-        floorNo: emp.floor_no,
+        spaceRole: resolveFloorSpaceRole(String(emp.department_code), String(emp.department_name)),
+        floorNo: Number(emp.floor_no),
         deskSlot: emp.desk_slot,
         modelProfile: emp.model_profile,
         sensitiveIsolated: emp.sensitive_isolated,
@@ -224,7 +226,7 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
     });
 
     const floors = depts.rows.map((d) => {
-      const floorDesks = desks.filter((dk) => dk.floorNo === d.floor_no);
+      const floorDesks = desks.filter((dk) => dk.departmentId === d.id);
       const floorEmpIds = new Set(floorDesks.map((dk) => dk.employeeId));
       const floorProjects = projects
         .filter((p) => p.member_ids.some((id) => floorEmpIds.has(id)))
@@ -238,10 +240,11 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
           deliveredWorkOrders: p.delivered_work_orders
         }));
       return {
-        floorNo: d.floor_no,
+        floorNo: Number(d.floor_no),
         departmentId: d.id,
         departmentCode: d.code,
         departmentName: d.name,
+        spaceRole: resolveFloorSpaceRole(String(d.code), String(d.name)),
         projects: floorProjects,
         desks: floorDesks
       };
@@ -257,7 +260,10 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
       },
       generatedAt: new Date().toISOString(),
       summary: {
+        floorCount: floors.length,
         totalEmployees: desks.length,
+        humanEmployees: desks.filter((d) => d.isHuman).length,
+        aiEmployees: desks.filter((d) => !d.isHuman).length,
         working: desks.filter((d) => d.visualState === 'working').length,
         inReview: desks.filter((d) => d.visualState === 'in_review').length,
         waitingApproval: desks.filter((d) => d.visualState === 'waiting_approval').length,

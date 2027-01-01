@@ -15,7 +15,7 @@ interface ControlPlaneProps {
     egress_strict_mode: boolean;
     telemetry_enabled: boolean;
   } | null;
-  employees: Array<{ id: string; code: string; name: string; title: string }>;
+  employees: Array<{ id: string; code: string; name: string; title: string; is_human?: boolean }>;
   onToast: (msg: string, isError?: boolean) => void;
   onRefreshGlobal: () => void;
 }
@@ -150,9 +150,14 @@ export const ControlPlaneView: React.FC<ControlPlaneProps> = ({
     }
   };
 
+  const aiEmployees = employees.filter((e) => !e.is_human);
+
   const testModelFallback = async () => {
-    const aiEmp = employees.find((e) => e.code === 'EMP-013') || employees[1];
-    if (!aiEmp) return;
+    const aiEmp = aiEmployees.find((e) => e.code === 'EMP-013') || aiEmployees[0];
+    if (!aiEmp) {
+      onToast('当前公司暂无 AI 员工可供测试', true);
+      return;
+    }
     try {
       const res = await apiFetch<{ modelRequested: string; modelActual: string; fallbackUsed: boolean; costUsd: number }>(
         '/api/model-gateway/invoke',
@@ -390,7 +395,7 @@ export const ControlPlaneView: React.FC<ControlPlaneProps> = ({
                   }}
                   className="px-2.5 py-1 rounded-lg bg-zinc-900 text-white text-[10px] hover:bg-zinc-800 cursor-pointer"
                 >
-                  同步 18 Bot 到 OpenMausBot
+                  同步 {aiEmployees.length} 个 AI Bot 到 OpenMausBot
                 </button>
                 <button
                   onClick={async () => {

@@ -112,6 +112,12 @@ export const KanbanView: React.FC<{
   };
 
   useEffect(() => {
+    setSelectedItem(null);
+    setOrderDetail(null);
+    setShowTrace(false);
+  }, [ctx.companyId]);
+
+  useEffect(() => {
     loadItems().catch(() => undefined);
   }, [ctx.companyId, typeFilter, projectFilter, search]);
 

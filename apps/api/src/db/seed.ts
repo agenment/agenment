@@ -1,7 +1,12 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
-import { PRESET_19_POSITIONS, PRESET_DEPARTMENTS, type WorkflowGraph } from '@agenment/shared';
+import {
+  PRESET_19_POSITIONS,
+  PRESET_DEPARTMENTS,
+  formatDepartmentGroupLabel,
+  type WorkflowGraph
+} from '@agenment/shared';
 import { pool, withTx } from './pool.js';
 import { runMigrations } from './migrate.js';
 import { encryptSecret } from '../lib/crypto.js';
@@ -133,36 +138,49 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
       deptByCode.set(d.code, res.rows[0].id);
     }
 
-    // Seed minimal Departments + 2 staff for Company 2
-    const c2Exec = await client.query(
-      `INSERT INTO departments (company_id, code, name, floor_no, sort_order)
-       VALUES ($1, 'executive', '子公司决策层', 6, 1) RETURNING id`,
-      [company2Id]
-    );
+    // Seed minimal Departments + 2 staff for Company 2 (contiguous floors: 1F Ops, 2F Executive)
     const c2Ops = await client.query(
       `INSERT INTO departments (company_id, code, name, floor_no, sort_order)
-       VALUES ($1, 'ops', '算力运维部', 3, 2) RETURNING id`,
+       VALUES ($1, 'ops', '算力运维部', 1, 1) RETURNING id`,
+      [company2Id]
+    );
+    const c2Exec = await client.query(
+      `INSERT INTO departments (company_id, code, name, floor_no, sort_order)
+       VALUES ($1, 'executive', '子公司决策层', 2, 2) RETURNING id`,
       [company2Id]
     );
     const c2Emps = await client.query(
       `INSERT INTO employees (company_id, department_id, code, name, title, role_type, is_human, model_profile, fallback_models, allowed_tools, allowed_doc_scopes, monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt, omb_group_label)
        VALUES
-       ($1, $2, 'SUB-001', '赵明远', '子公司总监', 'boss', TRUE, 'human/director', '[]'::jsonb, '["*"]'::jsonb, '["*"]'::jsonb, 3000, TRUE, '6F-A1', '子公司拍板人', '6F-子公司决策层'),
-       ($1, $3, 'SUB-002', '宁算', '算力集群运维员', 'worker', FALSE, 'codex/gpt-6.2-sol', '["group/moa","zhipu/glm-5.4"]'::jsonb, '["workstation_provision","backup_manage"]'::jsonb, '["company_handbook","infra"]'::jsonb, 200, TRUE, '3F-A1', '负责机房日常巡检与容器调度', '3F-算力运维部')
+       ($1, $2, 'SUB-001', '赵明远', '子公司总监', 'boss', TRUE, 'human/director', '[]'::jsonb, '["*"]'::jsonb, '["*"]'::jsonb, 3000, TRUE, '2F-A1', '子公司拍板人', '2F-子公司决策层'),
+       ($1, $3, 'SUB-002', '宁算', '算力集群运维员', 'worker', FALSE, 'codex/gpt-6.2-sol', '["group/moa","zhipu/glm-5.4"]'::jsonb, '["workstation_provision","backup_manage"]'::jsonb, '["company_handbook","infra"]'::jsonb, 200, TRUE, '1F-A1', '负责机房日常巡检与容器调度', '1F-算力运维部')
        RETURNING id, code`,
       [company2Id, c2Exec.rows[0].id, c2Ops.rows[0].id]
     );
     const c2BossId = c2Emps.rows.find((r) => r.code === 'SUB-001')!.id as string;
+    const c2OpsEmpId = c2Emps.rows.find((r) => r.code === 'SUB-002')!.id as string;
+
+    // Default approval policies for Company 2
+    await client.query(
+      `INSERT INTO approval_policies (company_id, action_type, display_name, description, require_boss_approval, auto_reject_after_min)
+       VALUES
+       ($1, 'external_message', '对外发送邮件与外部消息', '向外部发送消息与邮件前，强制暂停等待子公司总监批准。', TRUE, 1440),
+       ($1, 'code_merge', '合并生产分支代码', '合入主干分支或触发生产发布前，强制等待子公司总监批准。', TRUE, 720),
+       ($1, 'spend_money', '付费采购与额度扩容', '任何涉及直接花钱或资源采购的动作，强制等待子公司总监批准。', TRUE, 1440)`,
+      [company2Id]
+    );
 
     // Seed 19 preset positions for Company 1
+    const deptMetaByCode = new Map(PRESET_DEPARTMENTS.map((d) => [d.code, d]));
     const empByCode = new Map<string, string>();
     for (const p of PRESET_19_POSITIONS) {
+      const deptMeta = deptMetaByCode.get(p.departmentCode as (typeof PRESET_DEPARTMENTS)[number]['code'])!;
       const res = await client.query(
         `INSERT INTO employees (
            company_id, department_id, code, name, title, role_type, is_human,
            model_profile, fallback_models, allowed_tools, allowed_doc_scopes,
-           monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,$15)
+           monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt, omb_group_label
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16)
          RETURNING id`,
         [
           companyId,
@@ -179,7 +197,8 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
           p.monthlyBudgetUsd,
           p.sensitiveIsolated,
           p.deskSlot,
-          p.systemPrompt
+          p.systemPrompt,
+          formatDepartmentGroupLabel(deptMeta.floorNo, deptMeta.name)
         ]
       );
       empByCode.set(p.code, res.rows[0].id);
@@ -596,11 +615,14 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
     await client.query(`UPDATE work_items SET project_id = $2 WHERE company_id = $1 AND project_id IS NULL AND item_type = 'task'`, [companyId, prj3.rows[0].id]);
     await client.query(`UPDATE deliverables d SET project_id = w.project_id FROM work_orders w WHERE d.work_order_id = w.id AND d.company_id = $1`, [companyId]);
 
-    // Seed an event for Company 2 too
+    // Seed initial ledger events for Company 2 too
     await client.query(
-      `INSERT INTO event_ledger (company_id, event_type, entity_type, entity_id, payload_json)
-       VALUES ($1, 'company.initialized', 'company', $2, '{"note":"独立子公司初始化"}'::jsonb)`,
-      [company2Id, company2Id]
+      `INSERT INTO event_ledger (company_id, event_type, actor_id, entity_type, entity_id, payload_json, created_at)
+       VALUES
+       ($1::uuid, 'company.initialized', $2::uuid, 'company', $1::text, '{"note":"独立子公司初始化","floors":2}'::jsonb, NOW() - INTERVAL '5 minutes'),
+       ($1::uuid, 'employee.heartbeat', $2::uuid, 'employee', $2::text, '{"status":"online"}'::jsonb, NOW() - INTERVAL '1 minute'),
+       ($1::uuid, 'employee.heartbeat', $3::uuid, 'employee', $3::text, '{"status":"online"}'::jsonb, NOW() - INTERVAL '2 minutes')`,
+      [company2Id, c2BossId, c2OpsEmpId]
     );
 
     console.log(`[seed] seeded demo-hq (${companyId}) with 19 positions and branch-ops (${company2Id})`);
