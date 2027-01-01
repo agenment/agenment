@@ -45,6 +45,20 @@ chmod +x scripts/smoke.sh && bash scripts/smoke.sh
 
 ## 容器部署
 
+主分支更新或推送 `v*.*.*` 版本标签后，GitHub Actions 会自动构建 `linux/amd64` 与 `linux/arm64` 多架构镜像并发布到 GitHub Container Registry：
+
+- `ghcr.io/agenment/agenment-api`
+- `ghcr.io/agenment/agenment-web`
+
+直接拉取预构建镜像启动：
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+需要固定版本时，可先设置 `AGENMENT_IMAGE_TAG=v1.0.0` 或 `AGENMENT_IMAGE_TAG=sha-<commit>` 再拉取启动。需要从本地源码构建时，执行：
+
 ```bash
 docker compose up -d --build
 ```
