@@ -208,7 +208,7 @@ test('3. 工单状态机铁律：不清先问、验收标准锁死、异岗检�
   });
   assert.equal(revEditRes.statusCode, 403);
 
-  // 3.9 Worker submits evidence & enters review
+  // 3.9 Worker submits evidence; must pass all 4 quality gates before entering review
   const evRes = await app.inject({
     method: 'POST',
     url: `/api/work-orders/${woId}/evidence`,
@@ -216,6 +216,22 @@ test('3. 工单状态机铁律：不清先问、验收标准锁死、异岗检�
     payload: { evidenceType: 'test_output', title: '压测日志', uriOrPath: 'logs://alert-bench.log', contentExcerpt: 'p99=140ms' }
   });
   assert.equal(evRes.statusCode, 201);
+  // Gates still pending -> submit-review must be blocked!
+  const pendingGateSubmit = await app.inject({
+    method: 'POST',
+    url: `/api/work-orders/${woId}/submit-review`,
+    headers: h({ 'x-actor-id': worker.id })
+  });
+  assert.equal(pendingGateSubmit.statusCode, 400);
+  assert.equal(pendingGateSubmit.json().error, 'quality_gates_incomplete');
+  const gatesPass1 = await app.inject({
+    method: 'POST',
+    url: `/api/work-orders/${woId}/gates/run`,
+    headers: h({ 'x-actor-id': worker.id })
+  });
+  assert.equal(gatesPass1.statusCode, 200);
+  assert.equal(gatesPass1.json().allPassed, true);
+
   const subRev = await app.inject({
     method: 'POST',
     url: `/api/work-orders/${woId}/submit-review`,
@@ -253,6 +269,13 @@ test('3. 工单状态机铁律：不清先问、验收标准锁死、异岗检�
     headers: h({ 'x-actor-id': worker.id }),
     payload: { evidenceType: 'test_output', title: '复测日志', uriOrPath: 'logs://alert-bench-v2.log', contentExcerpt: 'p99=62ms PASS' }
   });
+  const gatesPass2 = await app.inject({
+    method: 'POST',
+    url: `/api/work-orders/${woId}/gates/run`,
+    headers: h({ 'x-actor-id': worker.id })
+  });
+  assert.equal(gatesPass2.statusCode, 200);
+  assert.equal(gatesPass2.json().allPassed, true);
   await app.inject({ method: 'POST', url: `/api/work-orders/${woId}/submit-review`, headers: h({ 'x-actor-id': worker.id }) });
   const passRes = await app.inject({
     method: 'POST',
