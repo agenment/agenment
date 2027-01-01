@@ -170,7 +170,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({
                 <div className="rounded-xl border border-stone-200/90 p-3.5 space-y-1">
                   <div className="font-semibold text-zinc-900">1. 点员工直接派活</div>
                   <p className="text-stone-600">
-                    在大楼里点击任意员工，右侧会滑出工位抽屉。写清要交什么和验收标准，指定一名异岗检查员，支持文字或语音一键派单。
+                    在大楼里点击任意员工，会先弹出快捷派活气泡；需要填写完整交付要求、指定异岗检查员或查看四道质量闸门与账本溯源时，可一键展开右侧完整工位抽屉。
                   </p>
                 </div>
                 <div className="rounded-xl border border-stone-200/90 p-3.5 space-y-1">
@@ -182,7 +182,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({
                 <div className="rounded-xl border border-stone-200/90 p-3.5 space-y-1">
                   <div className="font-semibold text-zinc-900">3. 项目聚焦、同事交流与会议</div>
                   <p className="text-stone-600">
-                    首页顶部可一键切换在办项目，立即高亮跨楼层项目团队与协作弧线；左下角可随时发起「同事交流」或「组织开会」，查看真实走动协同与会议纪要入库。
+                    首页左侧「在办项目」卡片可一键切换项目聚焦，立即高亮跨楼层项目团队与协作弧线；左下角可随时发起「同事交流」或「组织开会」，查看真实走动协同与会议纪要入库。
                   </p>
                 </div>
                 <div className="rounded-xl border border-stone-200/90 p-3.5 space-y-1">
