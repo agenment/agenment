@@ -17,7 +17,8 @@ import {
   createReceptionPlaqueTexture,
   createSkyDomeTexture,
   createWallBoardTexture,
-  type FloorWallProjectInfo
+  type FloorWallProjectInfo,
+  type FloorWorkOrderStats
 } from './textures';
 
 export interface CharacterRig {
@@ -1137,8 +1138,8 @@ function createFourGatePipeline(): THREE.Group {
         depthWrite: false
       })
     );
-    labelSp.scale.set(1.06, 0.3, 1);
-    labelSp.position.set(0, 1.44, 0);
+    labelSp.scale.set(0.96, 0.27, 1);
+    labelSp.position.set(0, 1.24, 0);
     archGroup.add(labelSp);
 
     g.add(archGroup);
@@ -1362,8 +1363,9 @@ function createExecutiveConferenceTable(): THREE.Group {
  */
 export function createFloorDecor(
   theme: FloorTheme,
-  floorProjects: FloorWallProjectInfo[] = []
-): { group: THREE.Group; wallBoardMat: THREE.MeshStandardMaterial } {
+  floorProjects: FloorWallProjectInfo[] = [],
+  workOrderStats?: FloorWorkOrderStats | null
+): { group: THREE.Group; wallBoardMat: THREE.MeshStandardMaterial; holoChartMat?: THREE.MeshBasicMaterial } {
   const g = new THREE.Group();
   const { slabW, slabD, floorH } = BUILDING_DIMS;
   const backZ = -slabD / 2 + 0.2;
@@ -1379,8 +1381,8 @@ export function createFloorDecor(
   rug.receiveShadow = true;
   g.add(rug);
 
-  // Luminous back wall project & analytics display (calibrated below upper-slab overhang & clear of ceiling fixtures)
-  const boardTex = createWallBoardTexture(theme, floorProjects);
+  // Luminous back wall display elevated into upper open wall zone ABOVE employee nameplates!
+  const boardTex = createWallBoardTexture(theme, floorProjects, workOrderStats);
   const wallBoardMat = new THREE.MeshStandardMaterial({
     map: boardTex,
     emissive: new THREE.Color(0xffffff),
@@ -1388,9 +1390,11 @@ export function createFloorDecor(
     emissiveIntensity: 0.52,
     roughness: 0.28
   });
-  const board = new THREE.Mesh(new THREE.PlaneGeometry(4.75, 1.82), wallBoardMat);
-  board.position.set(0, 1.94, backZ + 0.05);
+  const board = new THREE.Mesh(new THREE.PlaneGeometry(4.45, 1.38), wallBoardMat);
+  board.position.set(0, 2.18, backZ + 0.05);
   g.add(board);
+
+  let holoChartMat: THREE.MeshBasicMaterial | undefined;
 
   // Warm tungsten ceiling light bars
   const ceilingY = floorH - 0.32;
@@ -1419,23 +1423,22 @@ export function createFloorDecor(
     confTable.position.set(-0.2, 0, 2.15);
     g.add(confTable);
 
-    const holoTex = createHoloChartTexture();
-    const holoPanel = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.22, 0.76),
-      new THREE.MeshBasicMaterial({
-        map: holoTex,
-        transparent: true,
-        side: THREE.DoubleSide,
-        depthWrite: false
-      })
-    );
-    holoPanel.position.set(2.15, 1.18, 1.85);
-    holoPanel.rotation.y = -0.22;
+    const holoTex = createHoloChartTexture(workOrderStats);
+    holoChartMat = new THREE.MeshBasicMaterial({
+      map: holoTex,
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    const holoPanel = new THREE.Mesh(new THREE.PlaneGeometry(1.16, 0.72), holoChartMat);
+    // Shifted right-front cleanly clear of the central executive back wallboard
+    holoPanel.position.set(4.55, 1.08, 2.05);
+    holoPanel.rotation.y = -0.38;
     holoPanel.name = 'holo-chart-panel';
     g.add(holoPanel);
 
     const robot = createCompanionRobot();
-    robot.position.set(3.25, 0, 1.55);
+    robot.position.set(3.35, 0, 2.0);
     robot.rotation.y = -0.62;
     robot.name = 'companion-robot';
     g.add(robot);
@@ -1465,13 +1468,14 @@ export function createFloorDecor(
     shelf.position.set(4.9, 0, backZ + 0.26);
     g.add(shelf);
   } else if (theme.spaceRole === 'delivery') {
-    // Delivery & QA: 4-Gate Quality Pipeline cleanly on right-center rear
+    // Delivery & QA: 4-Gate Quality Pipeline shifted right & forward clear of the central back wallboard!
     const pipeline = createFourGatePipeline();
-    pipeline.position.set(2.55, 0, -0.85);
+    pipeline.position.set(3.55, 0, 0.72);
+    pipeline.scale.set(0.86, 0.86, 0.86);
     g.add(pipeline);
 
     const lounge = createBeanbagLounge();
-    lounge.position.set(3.85, 0, 2.15);
+    lounge.position.set(4.65, 0, 2.45);
     g.add(lounge);
   } else if (theme.spaceRole === 'research') {
     // Research: dual bookshelves + science lab bench tucked to front-right corner
@@ -1505,15 +1509,16 @@ export function createFloorDecor(
       g.add(cab);
     }
   } else if (theme.spaceRole === 'lobby') {
+    // Decorative cyan arch framed on the left lobby alcove, never slicing the central 1F wallboard or receptionist!
     const cyanArch = new THREE.Mesh(
-      new THREE.TorusGeometry(2.15, 0.045, 10, 36, Math.PI),
+      new THREE.TorusGeometry(1.45, 0.04, 10, 32, Math.PI),
       new THREE.MeshStandardMaterial({
         color: 0x22f3e6,
         emissive: 0x14e8d8,
-        emissiveIntensity: 1.75
+        emissiveIntensity: 1.55
       })
     );
-    cyanArch.position.set(-1.25, 0.85, backZ + 0.14);
+    cyanArch.position.set(-4.35, 0.42, backZ + 0.14);
     g.add(cyanArch);
 
     const chairMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.62 });
@@ -1536,7 +1541,7 @@ export function createFloorDecor(
     g.add(shelf);
   }
 
-  return { group: g, wallBoardMat };
+  return { group: g, wallBoardMat, holoChartMat };
 }
 
 /** Panoramic glass elevator shaft & moving illuminated cab on the right exterior edge */

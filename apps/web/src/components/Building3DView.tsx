@@ -21,6 +21,7 @@ import {
   Send,
   Share2,
   ShieldAlert,
+  SlidersHorizontal,
   Sun,
   Sunset,
   Tag,
@@ -28,7 +29,13 @@ import {
   Users,
   X
 } from 'lucide-react';
-import { apiFetch, DESK_STATE_META, type ApiContext } from '../lib/api';
+import {
+  apiFetch,
+  DESK_STATE_META,
+  formatLedgerEventLabel,
+  formatQualityGateStatus,
+  type ApiContext
+} from '../lib/api';
 import {
   LIGHTING_PRESETS,
   STATE_VISUALS,
@@ -168,6 +175,15 @@ export interface BuildingSnapshot {
     activeMeetings?: number;
     activeInteractions?: number;
     activeProjects?: number;
+    staleCount?: number;
+    workOrderStats?: {
+      total: number;
+      backlog: number;
+      inProgress: number;
+      inReview: number;
+      blocked: number;
+      delivered: number;
+    };
   };
   projects?: BuildingProject[];
   activeMeetings?: BackendMeetingRecord[];
@@ -178,6 +194,14 @@ export interface BuildingSnapshot {
     departmentCode: string;
     departmentName: string;
     spaceRole?: FloorSpaceRole;
+    workOrderStats?: {
+      total: number;
+      backlog: number;
+      inProgress: number;
+      inReview: number;
+      blocked: number;
+      delivered: number;
+    };
     projects?: Array<{
       id: string;
       code: string;
@@ -192,12 +216,14 @@ export interface BuildingSnapshot {
 }
 
 interface Props {
+  isActive?: boolean;
   ctx: ApiContext;
   snapshot: BuildingSnapshot | null;
   lightingMode: LightingMode;
   focusedProjectId?: string | null;
   onSelectProject?: (projectId: string | null) => void;
   onLightingModeChange: (mode: LightingMode) => void;
+  onOpenControlPlane?: () => void;
   onRefresh: () => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
@@ -205,12 +231,14 @@ interface Props {
 const LIGHTING_ORDER: LightingMode[] = ['night', 'dusk', 'day'];
 
 export const Building3DView: React.FC<Props> = ({
+  isActive = true,
   ctx,
   snapshot,
   lightingMode,
   focusedProjectId = null,
   onSelectProject,
   onLightingModeChange,
+  onOpenControlPlane,
   onRefresh,
   onToast
 }) => {
@@ -236,6 +264,7 @@ export const Building3DView: React.FC<Props> = ({
   const [projectionMode, setProjectionMode] = useState<CameraProjectionMode>('isometric');
   const [showLabels, setShowLabels] = useState(true);
   const [showInteractions, setShowInteractions] = useState(true);
+  const [showViewTools, setShowViewTools] = useState(false);
   const [statusCycleIdx, setStatusCycleIdx] = useState<Record<string, number>>({});
 
   // Meeting UI state
@@ -375,6 +404,9 @@ export const Building3DView: React.FC<Props> = ({
   }, [selectedDesk?.employeeId, selectedDesk?.activeWorkOrder?.id, allDesks]);
 
   const handleFocusOverview = useCallback(() => {
+    setShowMeetingMenu(false);
+    setShowChatMenu(false);
+    setShowViewTools(false);
     setSelectedFloor(null);
     setSelectedDesk(null);
     controllerRef.current?.setSelection(null, null);
@@ -382,6 +414,9 @@ export const Building3DView: React.FC<Props> = ({
   }, []);
 
   const handleFocusFloor = useCallback((floorNo: number) => {
+    setShowMeetingMenu(false);
+    setShowChatMenu(false);
+    setShowViewTools(false);
     setSelectedFloor(floorNo);
     setSelectedDesk(null);
     controllerRef.current?.setSelection(floorNo, null);
@@ -389,6 +424,9 @@ export const Building3DView: React.FC<Props> = ({
   }, []);
 
   const handleFocusDesk = useCallback((desk: BuildingDesk) => {
+    setShowMeetingMenu(false);
+    setShowChatMenu(false);
+    setShowViewTools(false);
     setSelectedFloor(desk.floorNo);
     setSelectedDesk(desk);
     controllerRef.current?.setSelection(desk.floorNo, desk.employeeId);
@@ -542,16 +580,27 @@ export const Building3DView: React.FC<Props> = ({
         }
       );
       if (reviewerId) {
-        const dRes = await apiFetch<{ pendingAsync?: boolean }>(`/api/work-orders/${intake.workOrder.id}/dispatch`, ctx, {
+        const dRes = await apiFetch<{ pendingAsync?: boolean; humanAssigned?: boolean }>(`/api/work-orders/${intake.workOrder.id}/dispatch`, ctx, {
           method: 'POST',
-          body: { assigneeId: selectedDesk.employeeId, reviewerId, autoExecute: false }
+          body: { assigneeId: selectedDesk.employeeId, reviewerId, autoExecute: true }
         });
-        setQuickAckBadge(`已接单 · ${intake.workOrder.code}${dRes.pendingAsync ? '（后台执行中）' : ''}`);
+        setQuickAckBadge(
+          `已接单 · ${intake.workOrder.code}${
+            dRes.humanAssigned ? '（真人协同）' : dRes.pendingAsync ? '（后台执行中）' : ''
+          }`
+        );
+        onToast(
+          dRes.humanAssigned
+            ? `已派发真人协同工单 ${intake.workOrder.code} 给 ${selectedDesk.name}（不触发 AI 计费）`
+            : dRes.pendingAsync
+              ? `${selectedDesk.name} 已接单 ${intake.workOrder.code}，执行底座正在后台处理`
+              : `${selectedDesk.name} 已接单 ${intake.workOrder.code} 并完成初始执行`
+        );
       } else {
         setQuickAckBadge(`已接单 · ${intake.workOrder.code}`);
+        onToast(`已建单 ${intake.workOrder.code}`);
       }
       setQuickTaskText('');
-      onToast(`${selectedDesk.name} 已接单 ${intake.workOrder.code}（已交由真实执行底座后台处理）`);
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : '快捷派活失败', true);
@@ -568,6 +617,8 @@ export const Building3DView: React.FC<Props> = ({
     const controller = new BuildingSceneController(container, {
       onSelectDesk: (desk) => {
         setShowMeetingMenu(false);
+        setShowChatMenu(false);
+        setShowViewTools(false);
         setSelectedFloor(desk.floorNo);
         setSelectedDesk(desk);
         controller.setSelection(desk.floorNo, desk.employeeId);
@@ -575,6 +626,8 @@ export const Building3DView: React.FC<Props> = ({
       },
       onSelectFloor: (floorNo) => {
         setShowMeetingMenu(false);
+        setShowChatMenu(false);
+        setShowViewTools(false);
         setSelectedFloor(floorNo);
         setSelectedDesk(null);
         controller.setSelection(floorNo, null);
@@ -582,6 +635,8 @@ export const Building3DView: React.FC<Props> = ({
       },
       onClearSelection: () => {
         setShowMeetingMenu(false);
+        setShowChatMenu(false);
+        setShowViewTools(false);
         setSelectedDesk(null);
         controller.setSelection(null, null);
         setSelectedFloor(null);
@@ -597,6 +652,10 @@ export const Building3DView: React.FC<Props> = ({
       controllerRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    controllerRef.current?.setPaused(!isActive);
+  }, [isActive]);
 
   useEffect(() => {
     if (snapshot && controllerRef.current) {
@@ -642,7 +701,7 @@ export const Building3DView: React.FC<Props> = ({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!isActive || isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -819,20 +878,18 @@ export const Building3DView: React.FC<Props> = ({
       }
     }
 
-    const fallbackOwner =
-      selectedDesk?.name ||
-      deptMeetingFloor?.departmentName ||
-      snapshot?.floors[0]?.departmentName ||
-      '负责团队';
-    const text =
-      voiceNote.trim() ||
-      `明天前请${fallbackOwner}交付巡检汇总报告，验收标准：附实测日志`;
+    // Never silently fabricate a demo work order when browser speech recognition is unavailable and input is empty!
+    const text = voiceNote.trim();
+    if (!text) {
+      onToast('当前浏览器未开启语音识别，请直接在输入框键入指令后再提交', true);
+      return;
+    }
     try {
       const res = await apiFetch<{ workOrder: { code: string } }>('/api/voice/dispatch', ctx, {
         method: 'POST',
         body: { transcript: text, targetEmployeeId: selectedDesk?.employeeId }
       });
-      onToast(`语音派活成功，已建单 ${res.workOrder.code}`);
+      onToast(`指令派活成功，已建单 ${res.workOrder.code}`);
       setVoiceNote('');
       onRefresh();
     } catch (err) {
@@ -1096,7 +1153,7 @@ export const Building3DView: React.FC<Props> = ({
                       <div
                         className="h-full rounded-full"
                         style={{
-                          width: `${Math.max(6, p.progress_pct)}%`,
+                          width: `${Math.max(0, Math.min(100, p.progress_pct))}%`,
                           backgroundColor: p.accent_color
                         }}
                       />
@@ -1243,326 +1300,400 @@ export const Building3DView: React.FC<Props> = ({
         </nav>
       )}
 
-      {/* Bottom-Left HUD: Scene, Camera, Drag & Meeting Controls */}
-      <div className="absolute bottom-4 left-4 z-10 flex flex-wrap items-center gap-1.5 pointer-events-auto">
-        <button
-          type="button"
-          onClick={() => setAutoRotate((prev) => !prev)}
-          title="开启或暂停慢速环绕漫游 (M)"
-          className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
-            autoRotate ? hudBtnActive : hudBtnIdle
-          }`}
-        >
-          <Compass className="w-3.5 h-3.5" />
-          漫游
-        </button>
-
-        <button
-          type="button"
-          onClick={handleFocusOverview}
-          title="重置为全景视角 (0)"
-          className={`px-3 py-1.5 rounded-xl border text-xs transition-colors cursor-pointer ${
-            selectedFloor === null && !selectedDesk ? hudBtnActive : hudBtnIdle
-          }`}
-        >
-          全景
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setSelectedFloor(null);
-            setSelectedDesk(null);
-            controllerRef.current?.setSelection(null, null);
-            controllerRef.current?.focusFrontElevation();
-          }}
-          title="正立面平视全楼 (F)"
-          className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${hudBtnIdle}`}
-        >
-          <LayoutPanelTop className="w-3.5 h-3.5" />
-          正立面
-        </button>
-
-        {/* Organize Meeting Popover Trigger */}
-        <div className="relative">
+      {/* Unified Single-Row Responsive Bottom HUD Container: ZERO overlap at 1440 / 1280 / 1024 / 390! */}
+      <div className="absolute bottom-3 left-3 right-3 z-10 flex items-end justify-between gap-2 pointer-events-none">
+        {/* Bottom-Left Controls */}
+        <div className="flex items-center gap-1.5 pointer-events-auto flex-wrap sm:flex-nowrap">
           <button
             type="button"
-            onClick={() => {
-              setShowChatMenu(false);
-              if (activeMeeting) {
-                handleEndMeeting();
-              } else {
-                setShowMeetingMenu((prev) => !prev);
+            onClick={handleFocusOverview}
+            title="重置为全景视角 (0)"
+            className={`px-2.5 py-1.5 rounded-xl border text-xs transition-colors cursor-pointer shrink-0 ${
+              selectedFloor === null && !selectedDesk ? hudBtnActive : hudBtnIdle
+            }`}
+          >
+            全景
+          </button>
+
+          {/* Organize Meeting Popover Trigger */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setShowChatMenu(false);
+                setShowViewTools(false);
+                if (activeMeeting) {
+                  handleEndMeeting();
+                } else {
+                  setShowMeetingMenu((prev) => !prev);
+                }
+              }}
+              disabled={meetingBusy}
+              title={activeMeeting ? '散会并让参会员工回到工位' : '召集数字员工走动集合并开会'}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+                activeMeeting
+                  ? 'bg-amber-400 text-slate-950 border-amber-300 font-semibold'
+                  : showMeetingMenu
+                    ? hudBtnActive
+                    : hudBtnIdle
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              {meetingBusy ? '召开中…' : activeMeeting ? '散会回工位' : '组织开会'}
+            </button>
+
+            {showMeetingMenu && !activeMeeting && (
+              <div
+                className={`absolute bottom-11 left-0 w-72 max-w-[calc(100vw-24px)] rounded-2xl border p-3.5 space-y-2.5 animate-modal-in ${hudCard}`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold">召集数字员工开会</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowMeetingMenu(false)}
+                    aria-label="关闭开会菜单"
+                    className="opacity-60 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  value={meetingTopic}
+                  onChange={(e) => setMeetingTopic(e.target.value)}
+                  placeholder="会议议题（选填，如：周度排期评审）"
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs border focus:outline-none ${
+                    isDark
+                      ? 'bg-white/8 border-white/15 text-slate-100 placeholder:text-slate-400'
+                      : 'bg-white border-stone-200 text-zinc-900 placeholder:text-stone-400'
+                  }`}
+                />
+                <div className="space-y-1.5">
+                  {execMeetingFloor && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartMeeting('executive')}
+                      className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
+                        isDark
+                          ? 'bg-white/6 border-white/10 hover:bg-white/14'
+                          : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        {execMeetingFloor.floorNo}F {execMeetingFloor.departmentName} · 高管会
+                      </div>
+                      <div className="text-[11px] opacity-70 mt-0.5">
+                        {floorCount > 1
+                          ? `各层负责人乘观光电梯到 ${execMeetingFloor.floorNo}F 集合`
+                          : `管理层在 ${execMeetingFloor.floorNo}F 会议区集合`}
+                      </div>
+                    </button>
+                  )}
+                  {deptMeetingFloor && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartMeeting('floor')}
+                      className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
+                        isDark
+                          ? 'bg-white/6 border-white/10 hover:bg-white/14'
+                          : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        {deptMeetingFloor.floorNo}F {deptMeetingFloor.departmentName} 站立碰头会
+                      </div>
+                      <div className="text-[11px] opacity-70 mt-0.5">
+                        本层在岗员工起身到走廊围成一圈讨论
+                      </div>
+                    </button>
+                  )}
+                  {reviewMeetingFloor && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartMeeting('workorder')}
+                      className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
+                        isDark
+                          ? 'bg-white/6 border-white/10 hover:bg-white/14'
+                          : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        {reviewMeetingFloor.floorNo}F 在办工单联合评审会
+                      </div>
+                      <div className="text-[11px] opacity-70 mt-0.5">
+                        施工者、异岗检查员与负责人在 {reviewMeetingFloor.floorNo}F 核验
+                      </div>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Peer-to-Peer Colleague Interaction Popover */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setShowMeetingMenu(false);
+                setShowViewTools(false);
+                setShowChatMenu((prev) => !prev);
+              }}
+              disabled={chatBusy}
+              title="安排两位员工起身走动并当面互动交流（支持跨楼层乘电梯）"
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+                showChatMenu ? hudBtnActive : hudBtnIdle
+              }`}
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              {chatBusy ? '连线中…' : '同事交流'}
+            </button>
+
+            {showChatMenu && (
+              <form
+                onSubmit={handleTriggerPeerChat}
+                className={`absolute bottom-11 left-0 w-76 max-w-[calc(100vw-24px)] rounded-2xl border p-3.5 space-y-2.5 animate-modal-in ${hudCard}`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold">安排员工走动交流</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowChatMenu(false)}
+                    aria-label="关闭交流菜单"
+                    className="opacity-60 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label className="block text-[10px] opacity-70 mb-1">发起人</label>
+                    <select
+                      value={chatFromId}
+                      onChange={(e) => setChatFromId(e.target.value)}
+                      className={`w-full px-2 py-1.5 rounded-lg text-[11px] border ${
+                        isDark
+                          ? 'bg-slate-900 border-white/15 text-slate-100'
+                          : 'bg-white border-stone-200 text-zinc-900'
+                      }`}
+                    >
+                      {allDesks.map((d) => (
+                        <option key={d.employeeId} value={d.employeeId}>
+                          {d.floorNo}F {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] opacity-70 mb-1">交流对象</label>
+                    <select
+                      value={chatToId}
+                      onChange={(e) => setChatToId(e.target.value)}
+                      className={`w-full px-2 py-1.5 rounded-lg text-[11px] border ${
+                        isDark
+                          ? 'bg-slate-900 border-white/15 text-slate-100'
+                          : 'bg-white border-stone-200 text-zinc-900'
+                      }`}
+                    >
+                      {allDesks.map((d) => (
+                        <option key={d.employeeId} value={d.employeeId}>
+                          {d.floorNo}F {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <input
+                  value={chatMsg}
+                  onChange={(e) => setChatMsg(e.target.value)}
+                  placeholder="交流内容（如：核对 PRJ-002 四道闸门证据）"
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs border focus:outline-none ${
+                    isDark
+                      ? 'bg-white/8 border-white/15 text-slate-100 placeholder:text-slate-400'
+                      : 'bg-white border-stone-200 text-zinc-900 placeholder:text-stone-400'
+                  }`}
+                />
+                <button
+                  type="submit"
+                  disabled={chatBusy}
+                  className="w-full py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-medium transition-colors cursor-pointer"
+                >
+                  {chatBusy ? '生成实时对话中…' : '立即走动交流'}
+                </button>
+              </form>
+            )}
+          </div>
+
+          {/* Inline secondary controls on xl+ (>=1280px) */}
+          <div className="hidden xl:flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setAutoRotate((prev) => !prev)}
+              title="开启或暂停慢速环绕漫游 (M)"
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
+                autoRotate ? hudBtnActive : hudBtnIdle
+              }`}
+            >
+              <Compass className="w-3.5 h-3.5" />
+              漫游
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedFloor(null);
+                setSelectedDesk(null);
+                controllerRef.current?.setSelection(null, null);
+                controllerRef.current?.focusFrontElevation();
+              }}
+              title="正立面平视全楼 (F)"
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${hudBtnIdle}`}
+            >
+              <LayoutPanelTop className="w-3.5 h-3.5" />
+              正立面
+            </button>
+            <button
+              type="button"
+              onClick={cycleLighting}
+              title="切换光影氛围：夜晚 / 黄昏 / 白天 (T)"
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${hudBtnIdle}`}
+            >
+              {lightingIcon}
+              {LIGHTING_PRESETS[lightingMode].label}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setProjectionMode((prev) => (prev === 'isometric' ? 'perspective' : 'isometric'))
               }
-            }}
-            disabled={meetingBusy}
-            title={activeMeeting ? '散会并让参会员工回到工位' : '召集数字员工走动集合并开会'}
-            className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-              activeMeeting
-                ? 'bg-amber-400 text-slate-950 border-amber-300 font-semibold'
-                : showMeetingMenu
-                  ? hudBtnActive
-                  : hudBtnIdle
-            }`}
-          >
-            <Users className="w-3.5 h-3.5" />
-            {meetingBusy ? '召开中…' : activeMeeting ? '散会回工位' : '组织开会'}
-          </button>
-
-          {showMeetingMenu && !activeMeeting && (
-            <div
-              className={`absolute bottom-11 left-0 w-72 rounded-2xl border p-3.5 space-y-2.5 animate-modal-in ${hudCard}`}
+              title="切换等距微缩与透视镜头 (P)"
+              className={`px-2.5 py-1.5 rounded-xl border text-xs transition-colors cursor-pointer ${
+                projectionMode === 'isometric' ? hudBtnActive : hudBtnIdle
+              }`}
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">召集数字员工开会</span>
+              {projectionMode === 'isometric' ? '等距微缩' : '透视视角'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowInteractions((prev) => !prev)}
+              title="显示或隐藏跨层与同层员工协作连线 (I)"
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
+                showInteractions ? hudBtnActive : hudBtnIdle
+              }`}
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              连线
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowLabels((prev) => !prev)}
+              title="显示或隐藏工位标牌与实时状态气泡"
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${hudBtnIdle}`}
+            >
+              {showLabels ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+              标牌
+            </button>
+          </div>
+
+          {/* Compact "视图工具" Popover on <1280px (1024px & 390px): eliminates ALL bottom HUD overlap! */}
+          <div className="relative xl:hidden shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setShowMeetingMenu(false);
+                setShowChatMenu(false);
+                setShowViewTools((v) => !v);
+              }}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
+                showViewTools ? hudBtnActive : hudBtnIdle
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              视图工具
+            </button>
+            {showViewTools && (
+              <div className={`absolute bottom-11 left-0 w-56 rounded-2xl border p-2.5 grid grid-cols-2 gap-1.5 animate-modal-in ${hudCard}`}>
                 <button
                   type="button"
-                  onClick={() => setShowMeetingMenu(false)}
-                  aria-label="关闭开会菜单"
-                  className="opacity-60 hover:opacity-100 cursor-pointer"
+                  onClick={() => setAutoRotate((prev) => !prev)}
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center justify-center gap-1 cursor-pointer ${
+                    autoRotate ? hudBtnActive : hudBtnIdle
+                  }`}
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <Compass className="w-3.5 h-3.5" /> 漫游
                 </button>
-              </div>
-              <input
-                value={meetingTopic}
-                onChange={(e) => setMeetingTopic(e.target.value)}
-                placeholder="会议议题（选填，如：周度排期评审）"
-                className={`w-full px-2.5 py-1.5 rounded-lg text-xs border focus:outline-none ${
-                  isDark
-                    ? 'bg-white/8 border-white/15 text-slate-100 placeholder:text-slate-400'
-                    : 'bg-white border-stone-200 text-zinc-900 placeholder:text-stone-400'
-                }`}
-              />
-              <div className="space-y-1.5">
-                {execMeetingFloor && (
-                  <button
-                    type="button"
-                    onClick={() => handleStartMeeting('executive')}
-                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
-                      isDark
-                        ? 'bg-white/6 border-white/10 hover:bg-white/14'
-                        : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
-                    }`}
-                  >
-                    <div className="font-semibold">
-                      {execMeetingFloor.floorNo}F {execMeetingFloor.departmentName} · 高管会
-                    </div>
-                    <div className="text-[11px] opacity-70 mt-0.5">
-                      {floorCount > 1
-                        ? `各层负责人乘观光电梯到 ${execMeetingFloor.floorNo}F 集合`
-                        : `管理层在 ${execMeetingFloor.floorNo}F 会议区集合`}
-                    </div>
-                  </button>
-                )}
-                {deptMeetingFloor && (
-                  <button
-                    type="button"
-                    onClick={() => handleStartMeeting('floor')}
-                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
-                      isDark
-                        ? 'bg-white/6 border-white/10 hover:bg-white/14'
-                        : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
-                    }`}
-                  >
-                    <div className="font-semibold">
-                      {deptMeetingFloor.floorNo}F {deptMeetingFloor.departmentName} 站立碰头会
-                    </div>
-                    <div className="text-[11px] opacity-70 mt-0.5">
-                      本层在岗员工起身到走廊围成一圈讨论
-                    </div>
-                  </button>
-                )}
-                {reviewMeetingFloor && (
-                  <button
-                    type="button"
-                    onClick={() => handleStartMeeting('workorder')}
-                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
-                      isDark
-                        ? 'bg-white/6 border-white/10 hover:bg-white/14'
-                        : 'bg-stone-50 border-stone-200 hover:bg-stone-100'
-                    }`}
-                  >
-                    <div className="font-semibold">
-                      {reviewMeetingFloor.floorNo}F 在办工单联合评审会
-                    </div>
-                    <div className="text-[11px] opacity-70 mt-0.5">
-                      施工者、异岗检查员与负责人在 {reviewMeetingFloor.floorNo}F 核验
-                    </div>
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Peer-to-Peer Colleague Interaction Popover */}
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => {
-              setShowMeetingMenu(false);
-              setShowChatMenu((prev) => !prev);
-            }}
-            disabled={chatBusy}
-            title="安排两位员工起身走动并当面互动交流（支持跨楼层乘电梯）"
-            className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
-              showChatMenu ? hudBtnActive : hudBtnIdle
-            }`}
-          >
-            <MessageCircle className="w-3.5 h-3.5" />
-            {chatBusy ? '连线中…' : '同事交流'}
-          </button>
-
-          {showChatMenu && (
-            <form
-              onSubmit={handleTriggerPeerChat}
-              className={`absolute bottom-11 left-0 w-76 rounded-2xl border p-3.5 space-y-2.5 animate-modal-in ${hudCard}`}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">安排员工走动交流</span>
                 <button
                   type="button"
-                  onClick={() => setShowChatMenu(false)}
-                  aria-label="关闭交流菜单"
-                  className="opacity-60 hover:opacity-100 cursor-pointer"
+                  onClick={() => {
+                    setSelectedFloor(null);
+                    setSelectedDesk(null);
+                    setShowViewTools(false);
+                    controllerRef.current?.setSelection(null, null);
+                    controllerRef.current?.focusFrontElevation();
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center justify-center gap-1 cursor-pointer ${hudBtnIdle}`}
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <LayoutPanelTop className="w-3.5 h-3.5" /> 正立面
+                </button>
+                <button
+                  type="button"
+                  onClick={cycleLighting}
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center justify-center gap-1 cursor-pointer ${hudBtnIdle}`}
+                >
+                  {lightingIcon} {LIGHTING_PRESETS[lightingMode].label}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setProjectionMode((prev) => (prev === 'isometric' ? 'perspective' : 'isometric'))
+                  }
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer ${
+                    projectionMode === 'isometric' ? hudBtnActive : hudBtnIdle
+                  }`}
+                >
+                  {projectionMode === 'isometric' ? '等距微缩' : '透视视角'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowInteractions((prev) => !prev)}
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center justify-center gap-1 cursor-pointer ${
+                    showInteractions ? hudBtnActive : hudBtnIdle
+                  }`}
+                >
+                  <Share2 className="w-3.5 h-3.5" /> 连线
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowLabels((prev) => !prev)}
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center justify-center gap-1 cursor-pointer ${hudBtnIdle}`}
+                >
+                  {showLabels ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />} 标牌
                 </button>
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                <div>
-                  <label className="block text-[10px] opacity-70 mb-1">发起人</label>
-                  <select
-                    value={chatFromId}
-                    onChange={(e) => setChatFromId(e.target.value)}
-                    className={`w-full px-2 py-1.5 rounded-lg text-[11px] border ${
-                      isDark
-                        ? 'bg-slate-900 border-white/15 text-slate-100'
-                        : 'bg-white border-stone-200 text-zinc-900'
-                    }`}
-                  >
-                    {allDesks.map((d) => (
-                      <option key={d.employeeId} value={d.employeeId}>
-                        {d.floorNo}F {d.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[10px] opacity-70 mb-1">交流对象</label>
-                  <select
-                    value={chatToId}
-                    onChange={(e) => setChatToId(e.target.value)}
-                    className={`w-full px-2 py-1.5 rounded-lg text-[11px] border ${
-                      isDark
-                        ? 'bg-slate-900 border-white/15 text-slate-100'
-                        : 'bg-white border-stone-200 text-zinc-900'
-                    }`}
-                  >
-                    {allDesks.map((d) => (
-                      <option key={d.employeeId} value={d.employeeId}>
-                        {d.floorNo}F {d.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <input
-                value={chatMsg}
-                onChange={(e) => setChatMsg(e.target.value)}
-                placeholder="交流内容（如：核对 PRJ-002 四道闸门证据）"
-                className={`w-full px-2.5 py-1.5 rounded-lg text-xs border focus:outline-none ${
-                  isDark
-                    ? 'bg-white/8 border-white/15 text-slate-100 placeholder:text-slate-400'
-                    : 'bg-white border-stone-200 text-zinc-900 placeholder:text-stone-400'
-                }`}
-              />
-              <button
-                type="submit"
-                disabled={chatBusy}
-                className="w-full py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-medium transition-colors cursor-pointer"
-              >
-                {chatBusy ? '生成实时对话中…' : '立即走动交流'}
-              </button>
-            </form>
-          )}
+            )}
+          </div>
         </div>
 
-        <button
-          type="button"
-          onClick={cycleLighting}
-          title="切换光影氛围：夜晚 / 黄昏 / 白天 (T)"
-          className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${hudBtnIdle}`}
-        >
-          {lightingIcon}
-          {LIGHTING_PRESETS[lightingMode].label}
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            setProjectionMode((prev) => (prev === 'isometric' ? 'perspective' : 'isometric'))
-          }
-          title="切换等距微缩与透视镜头 (P)"
-          className={`px-3 py-1.5 rounded-xl border text-xs transition-colors cursor-pointer ${
-            projectionMode === 'isometric' ? hudBtnActive : hudBtnIdle
-          }`}
-        >
-          {projectionMode === 'isometric' ? '等距微缩' : '透视视角'}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setShowInteractions((prev) => !prev)}
-          title="显示或隐藏跨层与同层员工协作连线 (I)"
-          className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
-            showInteractions ? hudBtnActive : hudBtnIdle
-          }`}
-        >
-          <Share2 className="w-3.5 h-3.5" />
-          互动连线
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setShowLabels((prev) => !prev)}
-          title="显示或隐藏工位标牌与实时状态气泡"
-          className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${hudBtnIdle}`}
-        >
-          {showLabels ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-          标牌
-        </button>
+        {/* Bottom-Right Interactive Live Ledger Status Chips (never collides with Bottom-Left!) */}
+        {statusChips.length > 0 && !selectedDesk && (
+          <div className="hidden md:flex items-center gap-1.5 pointer-events-auto shrink-0">
+            {statusChips.map(({ key, count }) => {
+              const st = STATE_VISUALS[key] || STATE_VISUALS.idle;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => jumpToStatus(key)}
+                  title={`点击定位到「${st.label}」的员工工位`}
+                  className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${hudBtnIdle}`}
+                >
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: st.hex }} />
+                  <span>{st.shortLabel}</span>
+                  <span className="tabular-nums font-semibold">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
-
-      {/* Bottom-Center Quiet Gesture Hint */}
-      <div className="hidden 2xl:flex absolute bottom-4 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
-        <div className={`px-4 py-1.5 rounded-full border text-[11px] tracking-wide ${hudCard}`}>
-          左键环绕 · 右键或按住空格上下拖拽楼体 · 滚轮缩放 · 点员工派活
-        </div>
-      </div>
-
-      {/* Bottom-Right Compact Interactive Live Ledger Status Chips */}
-      {statusChips.length > 0 && !selectedDesk && (
-        <div className="hidden md:flex absolute bottom-4 right-4 z-10 items-center gap-1.5 pointer-events-auto">
-          {statusChips.map(({ key, count }) => {
-            const st = STATE_VISUALS[key] || STATE_VISUALS.idle;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => jumpToStatus(key)}
-                title={`点击定位到「${st.label}」的员工工位`}
-                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${hudBtnIdle}`}
-              >
-                <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: st.hex }} />
-                <span>{st.shortLabel}</span>
-                <span className="tabular-nums font-semibold">{count}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
 
       {/* Floating Cursor Hover Tooltip */}
       {hoverInfo && !selectedDesk && (
@@ -1612,7 +1743,7 @@ export const Building3DView: React.FC<Props> = ({
               </div>
               <div className="mt-1 flex items-center gap-1.5 text-[11px] text-stone-500 flex-wrap">
                 <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 font-mono">
-                  {selectedDesk.isHuman ? '人类总监' : selectedDesk.modelProfile}
+                  {selectedDesk.isHuman ? '真人编制' : selectedDesk.modelProfile}
                 </span>
                 <span>{selectedDesk.floorNo}F · {selectedDesk.statusLabel}</span>
               </div>
@@ -1621,13 +1752,14 @@ export const Building3DView: React.FC<Props> = ({
                   {selectedDesk.projects.map((pr) => (
                     <span
                       key={pr.id}
+                      title={`${pr.code} ${pr.name}`}
                       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-stone-100 text-[10px] text-zinc-700 border border-stone-200"
                     >
                       <span
                         className="w-1.5 h-1.5 rounded-full"
                         style={{ backgroundColor: pr.color }}
                       />
-                      {pr.code} {pr.name.slice(0, 8)}
+                      {pr.code} {pr.name.length > 8 ? `${pr.name.slice(0, 8)}…` : pr.name}
                     </span>
                   ))}
                 </div>
@@ -1700,20 +1832,32 @@ export const Building3DView: React.FC<Props> = ({
             </button>
           </form>
 
+          {(selectedDesk.visualState === 'waiting_approval' || selectedDesk.visualState === 'stuck_escalated') && onOpenControlPlane && (
+            <button
+              type="button"
+              onClick={onOpenControlPlane}
+              className="w-full py-1.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium cursor-pointer"
+            >
+              {selectedDesk.visualState === 'waiting_approval' ? '去批准线一键审批 →' : '去告警台立即处置 →'}
+            </button>
+          )}
+
           {deskGates.length > 0 && (
             <div className="grid grid-cols-4 gap-1">
               {deskGates.map((g) => (
                 <div
                   key={g.gate_key}
-                  className={`py-1 rounded-lg border text-center text-[10px] ${
+                  title={g.summary || g.label}
+                  className={`py-1 px-1 rounded-lg border text-center text-[10px] ${
                     g.status === 'passed'
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                       : g.status === 'blocked'
-                        ? 'bg-rose-50 border-rose-200 text-rose-700'
-                        : 'bg-stone-50 border-stone-200 text-stone-500'
+                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                        : 'bg-stone-50 border-stone-200 text-stone-600'
                   }`}
                 >
-                  {g.label}
+                  <div className="font-semibold truncate">{g.label}</div>
+                  <div className="text-[9px] opacity-80">{formatQualityGateStatus(g.status)}</div>
                 </div>
               ))}
             </div>
@@ -1800,8 +1944,8 @@ export const Building3DView: React.FC<Props> = ({
                   </div>
                   <div className="flex justify-between">
                     <span>事件类型</span>
-                    <span className="font-mono text-zinc-800">
-                      {selectedDesk.latestLedgerEvent.eventType}
+                    <span className="text-zinc-800">
+                      {formatLedgerEventLabel(selectedDesk.latestLedgerEvent.eventType)}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -1829,6 +1973,68 @@ export const Building3DView: React.FC<Props> = ({
                 </div>
               )}
             </div>
+
+            {(selectedDesk.visualState === 'waiting_approval' || selectedDesk.visualState === 'stuck_escalated') && onOpenControlPlane && (
+              <button
+                type="button"
+                onClick={onOpenControlPlane}
+                className="w-full py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium cursor-pointer"
+              >
+                {selectedDesk.visualState === 'waiting_approval' ? '前往批准与底座一键审批 →' : '前往批准与底座解除告警 →'}
+              </button>
+            )}
+
+            {/* Complete Four-Gate Quality Pipeline inside Full Drawer */}
+            {selectedDesk.activeWorkOrder && (
+              <div className="rounded-xl bg-stone-50 border border-stone-200/80 p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-900">四道质量闸门流水线</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!selectedDesk.activeWorkOrder) return;
+                      try {
+                        const r = await apiFetch<{ allPassed: boolean; gates: typeof deskGates }>(
+                          `/api/work-orders/${selectedDesk.activeWorkOrder.id}/gates/run`,
+                          ctx,
+                          { method: 'POST', body: { useModelDiffReview: false } }
+                        );
+                        setDeskGates(r.gates || []);
+                        onToast(r.allPassed ? '四道质量闸门全部通过' : '闸门已阻断并短路后续环节', !r.allPassed);
+                        onRefresh();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : '运行闸门失败', true);
+                      }
+                    }}
+                    className="px-2 py-1 rounded-lg bg-zinc-900 text-white text-[10px] hover:bg-zinc-800 cursor-pointer"
+                  >
+                    运行四道闸门
+                  </button>
+                </div>
+                {deskGates.length === 0 ? (
+                  <div className="text-[11px] text-stone-400">暂无闸门运行记录，点击右上角即可一键检测。</div>
+                ) : (
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {deskGates.map((g) => (
+                      <div
+                        key={g.gate_key}
+                        title={g.summary || g.label}
+                        className={`py-1.5 px-1 rounded-lg border text-center text-[10px] ${
+                          g.status === 'passed'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : g.status === 'blocked'
+                              ? 'bg-rose-50 border-rose-200 text-rose-800'
+                              : 'bg-white border-stone-200 text-stone-600'
+                        }`}
+                      >
+                        <div className="font-semibold truncate">{g.label}</div>
+                        <div className="text-[9px] opacity-80">{formatQualityGateStatus(g.status)}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <form onSubmit={handleDirectDispatch} className="space-y-2.5">
               <div className="text-xs font-semibold text-zinc-900 flex items-center gap-1.5">

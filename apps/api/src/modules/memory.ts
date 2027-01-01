@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import { assertEmployeeInCompany } from '../lib/tenant.js';
 
 export async function assembleDispatchContext(
   companyId: string,
@@ -83,6 +84,7 @@ export async function registerMemoryRoutes(app: FastifyInstance): Promise<void> 
   app.get('/api/employees/:id/memories', async (req) => {
     const actor = await resolveContext(req);
     const { id } = req.params as { id: string };
+    await assertEmployeeInCompany(actor.companyId, id, { requireActive: false, label: '员工' });
     const res = await pool.query(
       `SELECT m.*, w.code AS work_order_code
        FROM employee_memories m
@@ -97,6 +99,7 @@ export async function registerMemoryRoutes(app: FastifyInstance): Promise<void> 
   app.get('/api/memory/dispatch-context/:employeeId', async (req) => {
     const actor = await resolveContext(req);
     const { employeeId } = req.params as { employeeId: string };
+    await assertEmployeeInCompany(actor.companyId, employeeId, { requireActive: false, label: '员工' });
     return assembleDispatchContext(actor.companyId, employeeId);
   });
 }

@@ -24,6 +24,7 @@ import {
   createEventCalloutTexture,
   createFloorPlaqueTexture,
   createFloorSurfaceTexture,
+  createHoloChartTexture,
   createInteractionTagTexture,
   createMonitorScreenTexture,
   createRooftopSignTexture,
@@ -179,6 +180,11 @@ export class BuildingSceneController {
     number,
     { mat: THREE.MeshStandardMaterial; theme: FloorTheme; key: string }
   >();
+  private holoChartMats: THREE.MeshBasicMaterial[] = [];
+  private holoChartKey = '';
+  private rooftopSignMat: THREE.MeshStandardMaterial | null = null;
+  private floorFasciaMats: Array<{ mat: THREE.MeshStandardMaterial; baseColor: number }> = [];
+  private paused = false;
   private floorStackIndex = new Map<number, number>();
   private floorMetaByNo = new Map<
     number,
@@ -267,7 +273,7 @@ export class BuildingSceneController {
       alpha: false
     });
     this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -277,10 +283,15 @@ export class BuildingSceneController {
     container.innerHTML = '';
     container.appendChild(this.renderer.domElement);
 
-    // Cinema optical post-processing (RenderPass + UnrealBloomPass + OutputPass)
+    // Cinema optical post-processing with half-resolution BloomPass to prevent high-DPR frame spikes
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.36, 0.48, 1.04);
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
+      0.34,
+      0.46,
+      1.06
+    );
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
 
@@ -486,18 +497,32 @@ export class BuildingSceneController {
   };
 
   private onResize = () => {
-    if (this.disposed) return;
+    if (this.disposed || this.paused) return;
     const w = this.container.clientWidth || 1200;
     const h = this.container.clientHeight || 720;
+    if (w < 10 || h < 10) return;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.composer.setSize(w, h);
-    this.bloomPass.setSize(w, h);
+    this.bloomPass.setSize(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
     if (this.selectedFloor === null && this.selectedDeskId === null && !this.activeMeeting) {
       this.focusOverview(true);
     }
   };
+
+  public setPaused(paused: boolean) {
+    if (this.paused === paused || this.disposed) return;
+    this.paused = paused;
+    if (paused) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    } else {
+      this.lastFrameTime = performance.now();
+      this.onResize();
+      this.animate();
+    }
+  }
 
   private getRaycastHit(clientX: number, clientY: number): THREE.Intersection | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -1480,7 +1505,7 @@ export class BuildingSceneController {
   }
 
   private animate = () => {
-    if (this.disposed) return;
+    if (this.disposed || this.paused) return;
     this.rafId = requestAnimationFrame(this.animate);
 
     const now = performance.now();
@@ -1750,7 +1775,53 @@ export class BuildingSceneController {
     this.elevatorCab = null;
     this.gateTicketMeshes = [];
     this.holoChartMeshes = [];
+    this.holoChartMats = [];
+    this.holoChartKey = '';
+    this.rooftopSignMat = null;
+    this.floorFasciaMats = [];
     this.companionRobotGroups = [];
+  }
+
+  private refreshAnnotationVisibility() {
+    const isDetailView =
+      this.selectedFloor !== null || this.selectedDeskId !== null || this.selectedProjectId !== null;
+    this.deskHandles.forEach((h) => {
+      h.tagSprite.visible = this.showLabels;
+      if (h.speechSprite) {
+        const nav = this.navStates.get(h.employeeId);
+        h.speechSprite.visible = this.showLabels && Boolean(nav?.speechText);
+      }
+      if (h.calloutSprite) {
+        const isCritical =
+          h.visualState === 'stuck_escalated' || h.visualState === 'waiting_approval';
+        const onFocusedFloor = this.selectedFloor !== null && h.floorNo === this.selectedFloor;
+        const isSelected = this.selectedDeskId === h.employeeId;
+        h.calloutSprite.visible =
+          this.showLabels &&
+          !h.speechSprite?.visible &&
+          h.visualState !== 'idle' &&
+          h.visualState !== 'unknown_stale' &&
+          (isCritical || onFocusedFloor || isSelected);
+      }
+    });
+    for (const flow of this.interactionFlows) {
+      if (flow.labelSprite) {
+        const fromH = this.deskHandles.get(flow.fromId);
+        const toH = this.deskHandles.get(flow.toId);
+        const matchesFloor =
+          this.selectedFloor !== null &&
+          (fromH?.floorNo === this.selectedFloor || toH?.floorNo === this.selectedFloor);
+        const matchesDesk =
+          this.selectedDeskId !== null &&
+          (flow.fromId === this.selectedDeskId || flow.toId === this.selectedDeskId);
+        // Hide verbose arc labels in wide Overview to eliminate 3-4 layer text piling; show on focus/spotlight!
+        flow.labelSprite.visible =
+          this.showLabels &&
+          this.showInteractions &&
+          isDetailView &&
+          (Boolean(this.selectedProjectId) || matchesFloor || matchesDesk);
+      }
+    }
   }
 
   private rebuildInteractions(snapshot: BuildingSnapshot) {
@@ -1842,15 +1913,15 @@ export class BuildingSceneController {
           new THREE.SpriteMaterial({
             map: tex,
             transparent: true,
-            depthTest: false,
+            depthTest: true,
             depthWrite: false
           })
         );
-        labelSprite.scale.set(2.45, 0.38, 1);
+        labelSprite.scale.set(2.2, 0.34, 1);
         const apex = curve.getPointAt(0.5);
-        labelSprite.position.copy(apex).add(new THREE.Vector3(0, 0.32, 0));
-        labelSprite.renderOrder = 20;
-        labelSprite.visible = this.showLabels && this.showInteractions;
+        labelSprite.position.copy(apex).add(new THREE.Vector3(0, 0.42, 0));
+        labelSprite.renderOrder = 14;
+        labelSprite.visible = false;
         this.interactionRoot.add(labelSprite);
       }
 
@@ -1908,6 +1979,7 @@ export class BuildingSceneController {
         }
       }
       this.interactionRoot.visible = this.showInteractions;
+      this.refreshAnnotationVisibility();
       return;
     }
 
@@ -1982,6 +2054,7 @@ export class BuildingSceneController {
     }
 
     this.interactionRoot.visible = this.showInteractions;
+    this.refreshAnnotationVisibility();
   }
 
   private formatCalloutText(desk: BuildingDesk): string | null {
@@ -2033,9 +2106,9 @@ export class BuildingSceneController {
       this.buildingRoot.add(col);
     }
 
-    // Slim curtain-wall mullions flanking outer bays
-    for (const mx of [-slabW * 0.29, slabW * 0.29]) {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(0.075, totalH, 0.075), steelMat);
+    // Slim curtain-wall mullions shifted outward to +-0.445*slabW so outer employee nameplates are 100% unobstructed!
+    for (const mx of [-slabW * 0.445, slabW * 0.445]) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(0.06, totalH, 0.06), steelMat);
       m.position.set(mx, baseY + totalH / 2, slabD / 2 - 0.06);
       this.buildingRoot.add(m);
     }
@@ -2049,7 +2122,7 @@ export class BuildingSceneController {
       this.elevatorShaftZ = elev.shaftZ;
     }
 
-    // Ground-floor glass entrance canopy (only when the ground floor is a reception lobby)
+    // Sleek, thin, high-clearance 1F glass entrance awning (only on lobby floor; never washes out 1F wallboard!)
     const groundFloor = sortedFloors[0];
     const groundSpaceRole = groundFloor
       ? (groundFloor.spaceRole ??
@@ -2057,16 +2130,17 @@ export class BuildingSceneController {
       : 'general';
     if (groundSpaceRole === 'lobby') {
       const canopy = new THREE.Mesh(
-        new THREE.BoxGeometry(4.8, 0.08, 1.5),
+        new THREE.BoxGeometry(4.1, 0.045, 0.82),
         new THREE.MeshPhysicalMaterial({
           color: 0xdbeafe,
           transparent: true,
-          opacity: 0.42,
+          opacity: 0.2,
           roughness: 0.12,
-          metalness: 0.3
+          metalness: 0.25,
+          depthWrite: false
         })
       );
-      canopy.position.set(0, baseY + floorH - 0.24, slabD / 2 + 0.74);
+      canopy.position.set(0, baseY + floorH - 0.12, slabD / 2 + 0.42);
       this.buildingRoot.add(canopy);
     }
 
@@ -2139,14 +2213,18 @@ export class BuildingSceneController {
       floorGroup.add(slab);
       this.pickables.push(slab);
 
-      // Crisp luminous architectural neon LED edge strip wrapping each floor (blooms softly!)
+      // Crisp luminous architectural neon LED edge strip wrapping each floor (calibrated for day & night contrast!)
+      const isDayNow = this.lightingMode === 'day';
+      const fasciaColorObj = new THREE.Color(theme.fasciaColor);
+      if (isDayNow) fasciaColorObj.multiplyScalar(0.72);
       const fasciaMat = new THREE.MeshStandardMaterial({
-        color: theme.fasciaColor,
+        color: fasciaColorObj,
         emissive: new THREE.Color(theme.fasciaColor),
-        emissiveIntensity: 1.85,
-        roughness: 0.2,
+        emissiveIntensity: isDayNow ? 0.55 : 1.85,
+        roughness: isDayNow ? 0.35 : 0.2,
         metalness: 0.15
       });
+      this.floorFasciaMats.push({ mat: fasciaMat, baseColor: theme.fasciaColor });
       const frontFascia = new THREE.Mesh(new THREE.BoxGeometry(slabW + 0.2, 0.11, 0.09), fasciaMat);
       frontFascia.position.set(0, 0.11, slabD / 2 + 0.04);
       floorGroup.add(frontFascia);
@@ -2165,14 +2243,23 @@ export class BuildingSceneController {
       backWall.receiveShadow = true;
       floorGroup.add(backWall);
 
-      const { group: decor, wallBoardMat } = createFloorDecor(theme, floor.projects || []);
+      const floorStats = floor.workOrderStats ?? snapshot.summary.workOrderStats ?? null;
+      const { group: decor, wallBoardMat, holoChartMat } = createFloorDecor(
+        theme,
+        floor.projects || [],
+        floorStats
+      );
       decor.position.y = slabThickness;
       floorGroup.add(decor);
       this.floorWallBoardMats.set(floor.floorNo, {
         mat: wallBoardMat,
         theme,
-        key: JSON.stringify(floor.projects || [])
+        key: JSON.stringify({ projects: floor.projects || [], stats: floorStats })
       });
+      if (holoChartMat) {
+        this.holoChartMats.push(holoChartMat);
+        this.holoChartKey = JSON.stringify(snapshot.summary.workOrderStats ?? null);
+      }
       const gateTicket = decor.getObjectByName('gate-pipeline-ticket');
       if (gateTicket) this.gateTicketMeshes.push(gateTicket);
       const holoChart = decor.getObjectByName('holo-chart-panel');
@@ -2274,8 +2361,8 @@ export class BuildingSceneController {
             depthWrite: false
           })
         );
-        tagSprite.scale.set(1.82, 0.455, 1);
-        tagSprite.position.set(0, unit.rig.standingDefault ? 2.02 : 1.82, 0);
+        tagSprite.scale.set(1.74, 0.435, 1);
+        tagSprite.position.set(0, unit.rig.standingDefault ? 1.88 : 1.66, 0);
         tagSprite.renderOrder = 10;
         tagSprite.visible = this.showLabels;
         unit.actorRoot.add(tagSprite);
@@ -2293,10 +2380,10 @@ export class BuildingSceneController {
               depthWrite: false
             })
           );
-          calloutSprite.scale.set(2.16, 0.5, 1);
-          calloutSprite.position.set(0, unit.rig.baseCalloutY, 0);
+          calloutSprite.scale.set(2.04, 0.47, 1);
+          calloutSprite.position.set(0, unit.rig.standingDefault ? 2.34 : 2.12, 0);
           calloutSprite.renderOrder = 12;
-          calloutSprite.visible = this.showLabels;
+          calloutSprite.visible = false;
           unit.actorRoot.add(calloutSprite);
         }
 
@@ -2407,19 +2494,20 @@ export class BuildingSceneController {
       this.buildingRoot.add(bulb);
     }
 
-    // Open-frame glowing golden neon rooftop signboard
+    // Open-frame glowing rooftop signboard calibrated per lighting mode (high-contrast slate-metal in Day mode!)
     const signW = 7.8;
     const signH = 1.68;
-    const signTex = createRooftopSignTexture(snapshot.company.name);
+    const signTex = createRooftopSignTexture(snapshot.company.name, this.lightingMode);
     const signFaceMat = new THREE.MeshStandardMaterial({
       map: signTex,
-      emissive: new THREE.Color(0xffe0a3),
+      emissive: new THREE.Color(this.lightingMode === 'day' ? 0xf59e0b : 0xffe0a3),
       emissiveMap: signTex,
-      emissiveIntensity: 1.55,
+      emissiveIntensity: this.lightingMode === 'day' ? 0.32 : 1.55,
       transparent: true,
       side: THREE.DoubleSide,
-      roughness: 0.2
+      roughness: this.lightingMode === 'day' ? 0.38 : 0.2
     });
+    this.rooftopSignMat = signFaceMat;
     const signMesh = new THREE.Mesh(new THREE.PlaneGeometry(signW, signH), signFaceMat);
     signMesh.position.set(0, roofY + 1.62, slabD / 2 - 1.45);
     this.buildingRoot.add(signMesh);
@@ -2432,14 +2520,26 @@ export class BuildingSceneController {
   }
 
   private patchDeskStatesInPlace(snapshot: BuildingSnapshot) {
+    const nextHoloKey = JSON.stringify(snapshot.summary.workOrderStats ?? null);
+    if (this.holoChartMats.length > 0 && nextHoloKey !== this.holoChartKey) {
+      this.holoChartKey = nextHoloKey;
+      for (const hMat of this.holoChartMats) {
+        const oldMap = hMat.map;
+        hMat.map = createHoloChartTexture(snapshot.summary.workOrderStats ?? null);
+        hMat.needsUpdate = true;
+        oldMap?.dispose();
+      }
+    }
+
     for (const floor of snapshot.floors) {
-      // Refresh dynamic back-wall project board if floor projects changed
+      // Refresh dynamic back-wall project & real work-order board if data changed
       const wb = this.floorWallBoardMats.get(floor.floorNo);
-      const nextKey = JSON.stringify(floor.projects || []);
+      const floorStats = floor.workOrderStats ?? snapshot.summary.workOrderStats ?? null;
+      const nextKey = JSON.stringify({ projects: floor.projects || [], stats: floorStats });
       if (wb && wb.key !== nextKey) {
         wb.key = nextKey;
         const oldWb = wb.mat.map;
-        const newWb = createWallBoardTexture(wb.theme, floor.projects || []);
+        const newWb = createWallBoardTexture(wb.theme, floor.projects || [], floorStats);
         wb.mat.map = newWb;
         wb.mat.emissiveMap = newWb;
         wb.mat.needsUpdate = true;
@@ -2545,6 +2645,7 @@ export class BuildingSceneController {
       }
     }
     this.applyProjectSpotlightVisuals();
+    this.refreshAnnotationVisibility();
   }
 
   public setSelectedProject(projectId: string | null) {
@@ -2615,6 +2716,7 @@ export class BuildingSceneController {
         next.hoverRing.visible = false;
       }
     }
+    this.refreshAnnotationVisibility();
   }
 
   public applyLightingMode(mode: LightingMode) {
@@ -2661,6 +2763,29 @@ export class BuildingSceneController {
     if (this.stars) {
       this.stars.visible = p.starsVisible;
     }
+
+    // Re-calibrate rooftop sign & floor neon fascia contrast for Day vs Night/Dusk!
+    const isDay = mode === 'day';
+    if (this.rooftopSignMat && this.currentSnapshot) {
+      const oldSign = this.rooftopSignMat.map;
+      const nextSign = createRooftopSignTexture(this.currentSnapshot.company.name, mode);
+      this.rooftopSignMat.map = nextSign;
+      this.rooftopSignMat.emissiveMap = nextSign;
+      this.rooftopSignMat.emissive.setHex(isDay ? 0xf59e0b : 0xffe0a3);
+      this.rooftopSignMat.emissiveIntensity = isDay ? 0.32 : 1.55;
+      this.rooftopSignMat.roughness = isDay ? 0.38 : 0.2;
+      this.rooftopSignMat.needsUpdate = true;
+      oldSign?.dispose();
+    }
+    for (const entry of this.floorFasciaMats) {
+      const c = new THREE.Color(entry.baseColor);
+      if (isDay) c.multiplyScalar(0.68);
+      entry.mat.color.copy(c);
+      entry.mat.emissive.setHex(entry.baseColor);
+      entry.mat.emissiveIntensity = isDay ? 0.55 : 1.85;
+      entry.mat.roughness = isDay ? 0.35 : 0.2;
+      entry.mat.needsUpdate = true;
+    }
   }
 
   public setProjectionMode(mode: CameraProjectionMode) {
@@ -2685,35 +2810,13 @@ export class BuildingSceneController {
 
   public setShowLabels(show: boolean) {
     this.showLabels = show;
-    this.deskHandles.forEach((h) => {
-      h.tagSprite.visible = show;
-      if (h.speechSprite) {
-        const nav = this.navStates.get(h.employeeId);
-        h.speechSprite.visible = show && Boolean(nav?.speechText);
-      }
-      if (h.calloutSprite) {
-        h.calloutSprite.visible =
-          show &&
-          !h.speechSprite?.visible &&
-          h.visualState !== 'idle' &&
-          h.visualState !== 'unknown_stale';
-      }
-    });
-    for (const flow of this.interactionFlows) {
-      if (flow.labelSprite) {
-        flow.labelSprite.visible = show && this.showInteractions;
-      }
-    }
+    this.refreshAnnotationVisibility();
   }
 
   public setShowInteractions(show: boolean) {
     this.showInteractions = show;
     this.interactionRoot.visible = show;
-    for (const flow of this.interactionFlows) {
-      if (flow.labelSprite) {
-        flow.labelSprite.visible = show && this.showLabels;
-      }
-    }
+    this.refreshAnnotationVisibility();
   }
 
   public focusOverview(immediate = false) {
@@ -2749,10 +2852,13 @@ export class BuildingSceneController {
   }
 
   public focusFloor(floorNo: number) {
-    const { baseY, floorH, centerY } = this.getBuildingMetrics();
+    const { baseY, floorH, topWithSignY } = this.getBuildingMetrics();
     const stackIdx = this.getFloorStackIdx(floorNo);
-    const rawFloorY = baseY + stackIdx * floorH + floorH * 0.46;
-    const lookY = THREE.MathUtils.clamp(rawFloorY, Math.min(rawFloorY + 1.2, centerY), rawFloorY);
+    const rawFloorY = baseY + stackIdx * floorH + floorH * 0.48;
+    // Correct lower <= upper clamp so 1F and 2F subsidiary floors center accurately in frame!
+    const minLookY = baseY + 1.0;
+    const maxLookY = Math.max(minLookY, topWithSignY - 1.2);
+    const lookY = THREE.MathUtils.clamp(rawFloorY, minLookY, maxLookY);
 
     const vFov = THREE.MathUtils.degToRad(this.camera.fov);
     const aspect = Math.max(0.6, this.camera.aspect || 1.5);

@@ -15,6 +15,15 @@ export interface FloorWallProjectInfo {
   deliveredWorkOrders: number;
 }
 
+export interface FloorWorkOrderStats {
+  total: number;
+  backlog: number;
+  inProgress: number;
+  inReview: number;
+  blocked: number;
+  delivered: number;
+}
+
 function roundRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -317,28 +326,32 @@ export function createCrescentMoonTexture(): THREE.CanvasTexture {
   return configureTexture(canvas);
 }
 
-/** Open architectural warm-gold neon rooftop sign */
-export function createRooftopSignTexture(companyName: string): THREE.CanvasTexture {
+/** Open architectural rooftop sign with dedicated high-contrast Day mode metal plate */
+export function createRooftopSignTexture(
+  companyName: string,
+  lightingMode: LightingMode = 'night'
+): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 1024;
   canvas.height = 232;
   const ctx = canvas.getContext('2d')!;
   ctx.clearRect(0, 0, 1024, 232);
 
-  ctx.fillStyle = 'rgba(10, 18, 38, 0.62)';
+  const isDay = lightingMode === 'day';
+  ctx.fillStyle = isDay ? 'rgba(15, 23, 42, 0.95)' : 'rgba(10, 18, 38, 0.68)';
   roundRect(ctx, 14, 14, 996, 204, 22);
   ctx.fill();
 
   ctx.save();
-  ctx.shadowColor = 'rgba(255, 196, 86, 0.95)';
-  ctx.shadowBlur = 24;
-  ctx.strokeStyle = '#ffd67d';
-  ctx.lineWidth = 7;
+  ctx.shadowColor = isDay ? 'rgba(217, 119, 6, 0.45)' : 'rgba(255, 196, 86, 0.95)';
+  ctx.shadowBlur = isDay ? 10 : 24;
+  ctx.strokeStyle = isDay ? '#f59e0b' : '#ffd67d';
+  ctx.lineWidth = isDay ? 8 : 7;
   roundRect(ctx, 18, 18, 988, 196, 18);
   ctx.stroke();
   ctx.restore();
 
-  ctx.strokeStyle = 'rgba(255, 232, 178, 0.45)';
+  ctx.strokeStyle = isDay ? 'rgba(253, 230, 138, 0.6)' : 'rgba(255, 232, 178, 0.45)';
   ctx.lineWidth = 2;
   roundRect(ctx, 30, 30, 964, 172, 12);
   ctx.stroke();
@@ -349,9 +362,9 @@ export function createRooftopSignTexture(companyName: string): THREE.CanvasTextu
   ctx.font = `700 ${fontSize}px "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.shadowColor = 'rgba(255, 184, 66, 0.95)';
-  ctx.shadowBlur = 28;
-  ctx.fillStyle = '#fff5d6';
+  ctx.shadowColor = isDay ? 'rgba(15, 23, 42, 0.85)' : 'rgba(255, 184, 66, 0.95)';
+  ctx.shadowBlur = isDay ? 6 : 28;
+  ctx.fillStyle = isDay ? '#fef3c7' : '#fff5d6';
   ctx.fillText(displayTitle, 512, 120);
   ctx.restore();
 
@@ -488,10 +501,11 @@ export function createCourtyardStoneTexture(): THREE.CanvasTexture {
   return configureTexture(canvas, 5, 5);
 }
 
-/** Dynamic back-wall multi-project & analytics display driven by LIVE PostgreSQL projects */
+/** Dynamic back-wall multi-project & real work-order distribution display driven strictly by PostgreSQL ledger */
 export function createWallBoardTexture(
   theme: FloorTheme,
-  floorProjects: FloorWallProjectInfo[] = []
+  floorProjects: FloorWallProjectInfo[] = [],
+  workOrderStats?: FloorWorkOrderStats | null
 ): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 640;
@@ -521,7 +535,6 @@ export function createWallBoardTexture(
   ctx.fillText(theme.wallBoardTitle, 36, 38);
 
   if (floorProjects.length > 0) {
-    // Live active project cards with progress bars on left 64%
     ctx.fillStyle = '#94a3b8';
     ctx.font = '600 15px "PingFang SC", "Noto Sans SC", sans-serif';
     ctx.fillText('本层参与在办项目', 28, 78);
@@ -529,33 +542,31 @@ export function createWallBoardTexture(
     floorProjects.slice(0, 3).forEach((proj, idx) => {
       const y = 96 + idx * 54;
       ctx.fillStyle = 'rgba(255,255,255,0.06)';
-      roundRect(ctx, 24, y, 390, 44, 10);
+      roundRect(ctx, 24, y, 386, 44, 10);
       ctx.fill();
 
-      // Project color bar
       ctx.fillStyle = proj.color || theme.fasciaHex;
       roundRect(ctx, 24, y, 7, 44, 4);
       ctx.fill();
 
-      // Project code + name
       ctx.fillStyle = '#f8fafc';
       ctx.font = '700 17px "PingFang SC", "Noto Sans SC", sans-serif';
       const label = `${proj.code} ${proj.name}`;
       ctx.fillText(label.length > 15 ? `${label.slice(0, 15)}…` : label, 42, y + 15);
 
-      // Progress track
       ctx.fillStyle = 'rgba(148,163,184,0.22)';
-      roundRect(ctx, 42, y + 29, 248, 8, 4);
+      roundRect(ctx, 42, y + 29, 244, 8, 4);
       ctx.fill();
-      ctx.fillStyle = proj.color || theme.fasciaHex;
-      roundRect(ctx, 42, y + 29, Math.max(12, Math.round((248 * proj.progressPct) / 100)), 8, 4);
-      ctx.fill();
+      if (proj.progressPct > 0) {
+        ctx.fillStyle = proj.color || theme.fasciaHex;
+        roundRect(ctx, 42, y + 29, Math.max(6, Math.round((244 * proj.progressPct) / 100)), 8, 4);
+        ctx.fill();
+      }
 
-      // Percentage + order count
       ctx.fillStyle = '#e2e8f0';
       ctx.font = '700 15px "SF Mono", "PingFang SC", monospace';
       ctx.textAlign = 'right';
-      ctx.fillText(`${proj.progressPct}% · ${proj.deliveredWorkOrders}/${proj.totalWorkOrders}单`, 404, y + 26);
+      ctx.fillText(`${proj.progressPct}% · ${proj.deliveredWorkOrders}/${proj.totalWorkOrders}单`, 400, y + 26);
       ctx.textAlign = 'left';
     });
   } else {
@@ -571,31 +582,64 @@ export function createWallBoardTexture(
     });
   }
 
-  // Right-side colorful Pixar analytics chart
-  const barColors = ['#38bdf8', '#a855f7', '#10e898', '#fbbf24', '#ff3b8d', theme.fasciaHex];
-  const bars = [48, 76, 62, 102, 86, 124];
-  bars.forEach((h, i) => {
-    ctx.fillStyle = barColors[i % barColors.length];
-    roundRect(ctx, 438 + i * 30, 248 - h, 18, h, 4);
-    ctx.fill();
-  });
+  // Right-side REAL ledger work-order status distribution (ZERO hardcoded fake bars!)
+  ctx.fillStyle = 'rgba(255,255,255,0.04)';
+  roundRect(ctx, 426, 70, 194, 188, 12);
+  ctx.fill();
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 13px "PingFang SC", "Noto Sans SC", sans-serif';
+  ctx.fillText('真实工单分布', 438, 86);
 
-  ctx.strokeStyle = '#fef08a';
-  ctx.lineWidth = 3.2;
-  ctx.beginPath();
-  bars.forEach((h, i) => {
-    const px = 447 + i * 30;
-    const py = 236 - h;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  });
-  ctx.stroke();
+  const stats = workOrderStats ?? { total: 0, backlog: 0, inProgress: 0, inReview: 0, blocked: 0, delivered: 0 };
+  if (stats.total === 0) {
+    ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 4]);
+    roundRect(ctx, 438, 108, 170, 134, 10);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '700 16px "PingFang SC", "Noto Sans SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('暂无在办工单', 523, 162);
+    ctx.fillStyle = '#64748b';
+    ctx.font = '500 13px "PingFang SC", "Noto Sans SC", sans-serif';
+    ctx.fillText('账本实时待命中', 523, 190);
+    ctx.textAlign = 'left';
+  } else {
+    const items = [
+      { label: '待办', val: stats.backlog, color: '#94a3b8' },
+      { label: '施工', val: stats.inProgress, color: '#10e898' },
+      { label: '检查', val: stats.inReview, color: '#a855f7' },
+      { label: '阻塞', val: stats.blocked, color: '#ff3b6b' },
+      { label: '已交', val: stats.delivered, color: '#38bdf8' }
+    ];
+    const maxVal = Math.max(1, ...items.map((it) => it.val));
+    items.forEach((it, i) => {
+      const bx = 438 + i * 34;
+      const barH = it.val > 0 ? Math.max(12, Math.round((it.val / maxVal) * 102)) : 3;
+      const by = 224 - barH;
+      ctx.fillStyle = it.val > 0 ? it.color : 'rgba(148,163,184,0.25)';
+      roundRect(ctx, bx, by, 22, barH, 4);
+      ctx.fill();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '700 12px "SF Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(it.val), bx + 11, by - 9);
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '500 11px "PingFang SC", sans-serif';
+      ctx.fillText(it.label, bx + 11, 242);
+    });
+    ctx.textAlign = 'left';
+  }
 
   return configureTexture(canvas);
 }
 
-/** 6F Holographic floating cyan data panel texture */
-export function createHoloChartTexture(): THREE.CanvasTexture {
+/** 6F Holographic floating cyan data panel driven by real company ledger stats */
+export function createHoloChartTexture(workOrderStats?: FloorWorkOrderStats | null): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 320;
   canvas.height = 200;
@@ -611,23 +655,45 @@ export function createHoloChartTexture(): THREE.CanvasTexture {
   roundRect(ctx, 6, 6, 308, 188, 16);
   ctx.stroke();
 
-  const heights = [45, 76, 62, 108, 92, 134];
-  heights.forEach((h, i) => {
-    ctx.fillStyle = i >= 4 ? '#34f5b2' : '#67e8f9';
-    roundRect(ctx, 32 + i * 44, 174 - h, 24, h, 5);
-    ctx.fill();
-  });
+  ctx.fillStyle = '#e0f2fe';
+  ctx.font = '700 16px "PingFang SC", "Noto Sans SC", sans-serif';
+  ctx.fillText('全公司工单实时态势', 22, 32);
 
-  ctx.strokeStyle = '#fde047';
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  heights.forEach((h, i) => {
-    const x = 44 + i * 44;
-    const y = 160 - h;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
+  const stats = workOrderStats ?? { total: 0, backlog: 0, inProgress: 0, inReview: 0, blocked: 0, delivered: 0 };
+  if (stats.total === 0) {
+    ctx.fillStyle = '#bae6fd';
+    ctx.font = '700 20px "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('0 工单 · 待派发', 160, 114);
+    ctx.textAlign = 'left';
+  } else {
+    const items = [
+      { label: '待办', val: stats.backlog, color: '#94a3b8' },
+      { label: '施工', val: stats.inProgress, color: '#34f5b2' },
+      { label: '检查', val: stats.inReview, color: '#c084fc' },
+      { label: '阻塞', val: stats.blocked, color: '#fb7185' },
+      { label: '已交', val: stats.delivered, color: '#67e8f9' }
+    ];
+    const maxVal = Math.max(1, ...items.map((it) => it.val));
+    items.forEach((it, i) => {
+      const x = 26 + i * 56;
+      const h = it.val > 0 ? Math.max(14, Math.round((it.val / maxVal) * 92)) : 4;
+      const y = 162 - h;
+      ctx.fillStyle = it.val > 0 ? it.color : 'rgba(186,230,253,0.28)';
+      roundRect(ctx, x, y, 32, h, 6);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 15px "SF Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(it.val), x + 16, y - 10);
+
+      ctx.fillStyle = '#bae6fd';
+      ctx.font = '600 12px "PingFang SC", sans-serif';
+      ctx.fillText(it.label, x + 16, 179);
+    });
+    ctx.textAlign = 'left';
+  }
 
   return configureTexture(canvas);
 }

@@ -5,6 +5,8 @@ import websocket from '@fastify/websocket';
 import { ZodError } from 'zod';
 import { RuntimeAdapterRegistry } from '@agenment/runtime-adapters';
 import { WorkstationProviderRegistry } from '@agenment/workstation-providers';
+import { pool } from './db/pool.js';
+import { getAuthMode, isValidUuid, resolveContext } from './lib/auth.js';
 import { realtimeBus, type LedgerEventRecord } from './lib/events.js';
 import { registerCompanyRoutes } from './modules/companies.js';
 import { registerOrgRoutes } from './modules/org.js';
@@ -68,33 +70,91 @@ export async function buildApp(): Promise<BuiltApp> {
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof ZodError) {
+      const firstIssues = err.issues.slice(0, 3).map((i) => {
+        const field = i.path.join('.') || '参数';
+        return `${field}: ${i.message}`;
+      });
       return reply.code(400).send({
         error: 'validation_error',
-        message: '请求参数校验失败',
+        message: firstIssues.length > 0 ? `请求参数校验失败（${firstIssues.join('；')}）` : '请求参数校验失败',
         issues: err.issues
       });
     }
-    const statusCode = (err as { statusCode?: number }).statusCode || 500;
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    return reply.code(statusCode).send({ error: statusCode >= 500 ? 'internal_error' : 'request_error', message });
+    const typedErr = err as { statusCode?: number; code?: string };
+    const statusCode = typedErr.statusCode || 500;
+    const errorCode =
+      statusCode < 500 && typedErr.code
+        ? typedErr.code
+        : statusCode >= 500
+          ? 'internal_error'
+          : 'request_error';
+    const message = statusCode >= 500 ? '服务内部错误，请稍后重试' : (err instanceof Error ? err.message : '请求失败');
+    return reply.code(statusCode).send({ error: errorCode, message });
   });
 
   app.get('/healthz', async () => ({
     ok: true,
     service: 'agenment-api',
+    authMode: getAuthMode(),
     telemetryEnabled: process.env.TELEMETRY_ENABLED === 'true',
     timestamp: new Date().toISOString()
   }));
 
-  // Realtime WebSocket feed for 3D building & live ledger updates
-  app.get('/ws/events', { websocket: true }, (socket) => {
+  app.get('/api/auth/context', async (req) => {
+    const authMode = getAuthMode();
+    const actor = await resolveContext(req);
+    return {
+      authMode,
+      allowPerspectiveSwitch: authMode === 'demo',
+      actor
+    };
+  });
+
+  // Realtime WebSocket feed scoped strictly to the subscribed companyId (never broadcasts cross-tenant events!)
+  app.get('/ws/events', { websocket: true }, async (socket, req) => {
+    const queryCompanyId = ((req.query as Record<string, string | undefined>)?.companyId || '').trim();
+    const headerCompanyId = ((req.headers['x-company-id'] as string | undefined) || '').trim();
+    const requested = queryCompanyId || headerCompanyId;
+
+    let subscribedCompanyId: string | null = null;
+    if (requested) {
+      if (!isValidUuid(requested)) {
+        socket.send(JSON.stringify({ type: 'error', error: 'invalid_company_id', message: '公司标识无效' }));
+        socket.close(1008, 'invalid_company_id');
+        return;
+      }
+      const cRes = await pool.query(`SELECT id FROM companies WHERE id = $1 LIMIT 1`, [requested]).catch(() => null);
+      if (!cRes?.rowCount) {
+        socket.send(JSON.stringify({ type: 'error', error: 'company_not_found', message: '所选公司不存在' }));
+        socket.close(1008, 'company_not_found');
+        return;
+      }
+      subscribedCompanyId = requested;
+    } else {
+      const first = await pool.query(
+        `SELECT c.id FROM companies c
+         ORDER BY (SELECT count(*) FROM employees e WHERE e.company_id = c.id AND e.active = TRUE) DESC, c.created_at ASC
+         LIMIT 1`
+      ).catch(() => null);
+      subscribedCompanyId = (first?.rows[0]?.id as string | undefined) || null;
+    }
+
+    if (!subscribedCompanyId) {
+      socket.close(1008, 'no_company');
+      return;
+    }
+
     const handler = (ev: LedgerEventRecord) => {
-      if (socket.readyState === 1) {
+      if (socket.readyState === 1 && ev.company_id === subscribedCompanyId) {
         socket.send(JSON.stringify({ type: 'ledger.event', event: ev }));
       }
     };
     realtimeBus.on('ledger.event', handler);
-    socket.send(JSON.stringify({ type: 'connected', message: 'Agenment 事件账本实时通道已连接' }));
+    socket.send(JSON.stringify({
+      type: 'connected',
+      companyId: subscribedCompanyId,
+      message: 'Agenment 事件账本实时通道已连接（已按当前公司隔离订阅）'
+    }));
     socket.on('close', () => {
       realtimeBus.off('ledger.event', handler);
     });

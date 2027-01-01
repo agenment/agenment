@@ -1,14 +1,18 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { resolveFloorSpaceRole, resolveMeetingFloor } from '@agenment/shared';
-import { pool } from '../db/pool.js';
+import { pool, withTx } from '../db/pool.js';
 import { resolveContext } from '../lib/auth.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import {
+  assertProjectInCompany,
+  assertUuidParam,
+  assertWorkOrderInCompany
+} from '../lib/tenant.js';
 import { invokeModelGateway } from './model-gateway.js';
 
 export async function registerMeetingRoutes(app: FastifyInstance): Promise<void> {
-  // List meetings (active + recent history)
   app.get('/api/building/meetings', async (req) => {
     const actor = await resolveContext(req);
     const res = await pool.query(
@@ -23,7 +27,6 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     return { meetings: res.rows };
   });
 
-  // Organize a real meeting: records meeting in DB + ledger, generates real multi-employee discussion via Magpie/Model Gateway!
   app.post('/api/building/meetings', async (req, reply) => {
     const actor = await resolveContext(req);
     const body = z.object({
@@ -31,6 +34,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       floorNo: z.number().int().min(1).max(12).optional(),
       hostEmployeeId: z.string().uuid().optional(),
       workOrderId: z.string().uuid().optional(),
+      projectId: z.string().uuid().optional(),
       participantIds: z.array(z.string().uuid()).min(2).max(10)
     }).parse(req.body);
 
@@ -64,27 +68,37 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       resolvedFloorNo = picked?.floorNo ?? companyFloors[companyFloors.length - 1].floorNo;
     }
 
+    let linkedWorkOrderId: string | null = null;
+    let linkedProjectId: string | null = null;
+    if (body.workOrderId) {
+      const wo = await assertWorkOrderInCompany(actor.companyId, body.workOrderId);
+      linkedWorkOrderId = wo.id;
+      if (wo.project_id) linkedProjectId = wo.project_id;
+    }
+    if (body.projectId) {
+      const prj = await assertProjectInCompany(actor.companyId, body.projectId);
+      linkedProjectId = prj.id;
+    }
+
     const uniqueIds = Array.from(new Set(body.participantIds));
     const empsRes = await pool.query(
-      `SELECT id, code, name, title, department_id, model_profile, fallback_models
+      `SELECT id, code, name, title, is_human, department_id, model_profile, fallback_models
        FROM employees
        WHERE company_id = $1 AND id = ANY($2::uuid[]) AND active = TRUE`,
       [actor.companyId, uniqueIds]
     );
     if ((empsRes.rowCount ?? 0) < 2) {
-      return reply.code(400).send({ error: 'participants_required', message: '组织会议至少需要 2 名在编员工' });
+      return reply.code(400).send({ error: 'participants_required', message: '组织会议至少需要 2 名当前公司在编员工' });
     }
     const participants = empsRes.rows;
     const host = participants.find((p) => p.id === body.hostEmployeeId) || participants[0];
 
-    // Generate authentic role-based meeting discussion & minutes using live Magpie / Model Gateway
     const transcript: Array<{ speakerId: string; speakerCode: string; speakerName: string; speakerTitle: string; message: string; at: string }> = [];
     let minutesSummary = '';
 
-    const aiSpeaker = participants.find((p) => p.model_profile !== 'human/director') || participants[0];
-    let linkedWorkOrderId: string | null = body.workOrderId ?? null;
+    // Only invoke AI gateway using an AI participant (never a human director!)
+    const aiSpeaker = participants.find((p) => !p.is_human && p.model_profile !== 'human/director') || null;
     try {
-      // Load real org headcount & linked work order context so MoA never hallucinates roles or gates!
       const deptCountRes = await pool.query(
         `SELECT d.floor_no, d.name,
                 count(*) FILTER (WHERE NOT e.is_human)::int AS ai_count,
@@ -105,10 +119,13 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         const codeMatch = body.topic.match(/WO-\d{4}-\d{3,}/);
         if (codeMatch) {
           const byCode = await pool.query(
-            `SELECT id FROM work_orders WHERE company_id = $1 AND code = $2 LIMIT 1`,
+            `SELECT id, project_id FROM work_orders WHERE company_id = $1 AND code = $2 LIMIT 1`,
             [actor.companyId, codeMatch[0]]
           );
-          if (byCode.rows[0]?.id) linkedWorkOrderId = byCode.rows[0].id;
+          if (byCode.rows[0]?.id) {
+            linkedWorkOrderId = byCode.rows[0].id;
+            if (!linkedProjectId && byCode.rows[0].project_id) linkedProjectId = byCode.rows[0].project_id;
+          }
         }
       }
       if (linkedWorkOrderId) {
@@ -122,47 +139,50 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         }
       }
 
-      const prompt = [
-        `你是真实虚拟公司会议助手，正在记录一场会议，议题：「${body.topic}」，地点：${resolvedFloorNo}F 会议区。`,
-        `公司真实编制（严禁编造人数）：${rosterSummary}。`,
-        `公司标准四道质量闸门（严禁改名编造）：1.单元测试 → 2.Lint → 3.类型检查 → 4.Diff审查。`,
-        woContext,
-        `参会成员：${participants.map((p) => `${p.name}（${p.title}，${p.code}）`).join('、')}。`,
-        '请紧扣关联工单与真实编制返回 JSON，包含字段：',
-        '1. turns: 数组，每个元素含 speakerName、message（每人 1 句务实专业意见，共 3 到 5 条，严禁臆造未提及的业务指标）',
-        '2. minutesSummary: 100 字以内的会议纪要与明确行动项。',
-        '仅输出纯 JSON，不要代码块标记。'
-      ].filter(Boolean).join('\n');
+      if (aiSpeaker) {
+        const prompt = [
+          `你是真实虚拟公司会议助手，正在记录一场会议，议题：「${body.topic}」，地点：${resolvedFloorNo}F 会议区。`,
+          `公司真实编制（严禁编造人数）：${rosterSummary}。`,
+          `公司标准四道质量闸门（严禁改名编造）：1.单元测试 → 2.Lint → 3.类型检查 → 4.Diff审查。`,
+          woContext,
+          `参会成员：${participants.map((p) => `${p.name}（${p.title}，${p.code}）`).join('、')}。`,
+          '请紧扣关联工单与真实编制返回 JSON，包含字段：',
+          '1. turns: 数组，每个元素含 speakerName、message（每人 1 句务实专业意见，共 3 到 5 条，严禁臆造未提及的业务指标）',
+          '2. minutesSummary: 100 字以内的会议纪要与明确行动项。',
+          '仅输出纯 JSON，不要代码块标记。'
+        ].filter(Boolean).join('\n');
 
-      const gw = await invokeModelGateway({
-        companyId: actor.companyId,
-        employeeId: aiSpeaker.id,
-        departmentId: aiSpeaker.department_id,
-        prompt,
-        modelProfile: aiSpeaker.model_profile === 'human/director' ? 'group/moa' : aiSpeaker.model_profile,
-        fallbackModels: Array.isArray(aiSpeaker.fallback_models) && aiSpeaker.fallback_models.length > 0
-          ? aiSpeaker.fallback_models
-          : ['group/moa', 'group/subagent']
-      });
+        const gw = await invokeModelGateway({
+          companyId: actor.companyId,
+          employeeId: aiSpeaker.id,
+          departmentId: aiSpeaker.department_id,
+          workOrderId: linkedWorkOrderId,
+          prompt,
+          modelProfile: aiSpeaker.model_profile,
+          fallbackModels: Array.isArray(aiSpeaker.fallback_models) && aiSpeaker.fallback_models.length > 0
+            ? aiSpeaker.fallback_models
+            : ['group/moa', 'group/subagent']
+        });
 
-      const cleaned = gw.outputText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-      const parsed = JSON.parse(cleaned) as {
-        turns?: Array<{ speakerName: string; message: string }>;
-        minutesSummary?: string;
-      };
-      if (Array.isArray(parsed.turns) && parsed.turns.length > 0) {
-        for (const t of parsed.turns) {
-          const matched = participants.find((p) => t.speakerName?.includes(p.name)) || participants[transcript.length % participants.length];
-          transcript.push({
-            speakerId: matched.id,
-            speakerCode: matched.code,
-            speakerName: matched.name,
-            speakerTitle: matched.title,
-            message: String(t.message || '').trim(),
-            at: new Date().toISOString()
-          });
+        const cleaned = gw.outputText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        const parsed = JSON.parse(cleaned) as {
+          turns?: Array<{ speakerName: string; message: string }>;
+          minutesSummary?: string;
+        };
+        if (Array.isArray(parsed.turns) && parsed.turns.length > 0) {
+          for (const t of parsed.turns) {
+            const matched = participants.find((p) => t.speakerName?.includes(p.name)) || participants[transcript.length % participants.length];
+            transcript.push({
+              speakerId: matched.id,
+              speakerCode: matched.code,
+              speakerName: matched.name,
+              speakerTitle: matched.title,
+              message: String(t.message || '').trim(),
+              at: new Date().toISOString()
+            });
+          }
+          minutesSummary = parsed.minutesSummary || `会议「${body.topic}」已达成共识并进入执行跟踪。`;
         }
-        minutesSummary = parsed.minutesSummary || `会议「${body.topic}」已达成共识并进入执行跟踪。`;
       }
     } catch {
       // Deterministic fallback if JSON parsing or offline mode returns plain text
@@ -183,8 +203,8 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     }
 
     const created = await pool.query(
-      `INSERT INTO employee_meetings (company_id, topic, floor_no, host_employee_id, work_order_id, participant_ids, status, transcript_json, minutes_summary)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,'active',$7::jsonb,$8)
+      `INSERT INTO employee_meetings (company_id, topic, floor_no, host_employee_id, work_order_id, project_id, participant_ids, status, transcript_json, minutes_summary)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'active',$8::jsonb,$9)
        RETURNING *`,
       [
         actor.companyId,
@@ -192,6 +212,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         resolvedFloorNo,
         host.id,
         linkedWorkOrderId,
+        linkedProjectId,
         JSON.stringify(participants.map((p) => p.id)),
         JSON.stringify(transcript),
         minutesSummary
@@ -199,7 +220,6 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     );
     const meeting = created.rows[0];
 
-    // Record real ledger events for host & every participant so 3D movement is 100% ledger-grounded!
     for (const p of participants) {
       await appendLedgerEvent({
         companyId: actor.companyId,
@@ -214,54 +234,77 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     return reply.code(201).send({ meeting, participants });
   });
 
-  // End meeting -> archive minutes into Deliverables Vault & employees return to desks
+  // Idempotent end-meeting: locks row, prevents duplicate minutes deliverables, preserves work_order_id & project_id!
   app.post('/api/building/meetings/:id/end', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
-    const existing = await pool.query(
-      `SELECT * FROM employee_meetings WHERE id = $1 AND company_id = $2`,
-      [id, actor.companyId]
-    );
-    if (!existing.rowCount) return reply.code(404).send({ error: 'meeting_not_found' });
-    const m = existing.rows[0];
+    const id = assertUuidParam((req.params as { id: string }).id, '会议 ID');
 
-    const uri = `deliverables://${actor.companyId}/meetings/${id}.md`;
-    const deliv = await pool.query(
-      `INSERT INTO deliverables (company_id, producer_id, title, artifact_type, version, storage_uri, content_preview, checksum_sha256, reviewed)
-       VALUES ($1,$2,$3,'report',1,$4,$5,$6,TRUE) RETURNING id`,
-      [
-        actor.companyId,
-        m.host_employee_id || actor.employeeId || null,
-        `会议纪要 · ${m.topic}`,
-        uri,
-        m.minutes_summary,
-        sha256Hex(`${uri}:${m.minutes_summary}`)
-      ]
-    );
+    const outcome = await withTx(async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM employee_meetings WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+        [id, actor.companyId]
+      );
+      if (!existing.rowCount) return null;
+      const m = existing.rows[0];
 
-    const updated = await pool.query(
-      `UPDATE employee_meetings
-       SET status = 'ended', ended_at = NOW(), deliverable_id = $2
-       WHERE id = $1 RETURNING *`,
-      [id, deliv.rows[0].id]
-    );
+      // Idempotent guard: already ended meeting never generates a duplicate deliverable!
+      if (m.status !== 'active') {
+        return { meeting: m, deliverableId: m.deliverable_id, idempotentReplay: true };
+      }
 
-    const pIds: string[] = Array.isArray(m.participant_ids) ? m.participant_ids : [];
-    for (const pid of pIds) {
-      await appendLedgerEvent({
-        companyId: actor.companyId,
-        eventType: 'meeting.ended',
-        actorId: pid,
-        entityType: 'employee_meeting',
-        entityId: id,
-        payload: { topic: m.topic, deliverableId: deliv.rows[0].id }
-      });
-    }
+      const uri = `deliverables://${actor.companyId}/meetings/${id}.md`;
+      const fullMinutes = [
+        `# 会议纪要 · ${m.topic}`,
+        '',
+        `- 会议地点：${m.floor_no}F 会议区`,
+        `- 纪要结论：${m.minutes_summary}`,
+        '',
+        '## 会议讨论记录',
+        ...((Array.isArray(m.transcript_json) ? m.transcript_json : []) as Array<{ speakerName?: string; speakerTitle?: string; message?: string }>)
+          .map((t) => `- ${t.speakerName || '参会人'}（${t.speakerTitle || ''}）：${t.message || ''}`)
+      ].join('\n');
 
-    return { meeting: updated.rows[0], deliverableId: deliv.rows[0].id };
+      const deliv = await client.query(
+        `INSERT INTO deliverables (company_id, work_order_id, project_id, producer_id, title, artifact_type, version, storage_uri, content_preview, checksum_sha256, reviewed)
+         VALUES ($1,$2,$3,$4,$5,'report',1,$6,$7,$8,TRUE) RETURNING id`,
+        [
+          actor.companyId,
+          m.work_order_id ?? null,
+          m.project_id ?? null,
+          m.host_employee_id || actor.employeeId || null,
+          `会议纪要 · ${m.topic}`,
+          uri,
+          fullMinutes,
+          sha256Hex(`${uri}:${fullMinutes}`)
+        ]
+      );
+
+      const updated = await client.query(
+        `UPDATE employee_meetings
+         SET status = 'ended', ended_at = NOW(), deliverable_id = $2
+         WHERE id = $1 AND company_id = $3 RETURNING *`,
+        [id, deliv.rows[0].id, actor.companyId]
+      );
+
+      const pIds: string[] = Array.isArray(m.participant_ids) ? m.participant_ids : [];
+      for (const pid of pIds) {
+        await appendLedgerEvent({
+          companyId: actor.companyId,
+          eventType: 'meeting.ended',
+          actorId: pid,
+          entityType: 'employee_meeting',
+          entityId: id,
+          payload: { topic: m.topic, deliverableId: deliv.rows[0].id, projectId: m.project_id ?? null }
+        }, client);
+      }
+
+      return { meeting: updated.rows[0], deliverableId: deliv.rows[0].id, idempotentReplay: false };
+    });
+
+    if (!outcome) return reply.code(404).send({ error: 'meeting_not_found' });
+    return outcome;
   });
 
-  // Peer-to-peer employee movement & conversation
   app.get('/api/building/interactions', async (req) => {
     const actor = await resolveContext(req);
     const res = await pool.query(
@@ -294,7 +337,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     }
 
     const staffRes = await pool.query(
-      `SELECT id, code, name, title, department_id, model_profile, fallback_models
+      `SELECT id, code, name, title, is_human, department_id, model_profile, fallback_models
        FROM employees WHERE company_id = $1 AND id IN ($2, $3) AND active = TRUE`,
       [actor.companyId, body.fromEmployeeId, body.toEmployeeId]
     );
@@ -304,18 +347,24 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
 
     let replyText = `收到，${toEmp.name}（${toEmp.title}）已同步该事项并按公司手册口径配合推进。`;
     try {
-      const responder = toEmp.model_profile === 'human/director' ? fromEmp : toEmp;
-      const gw = await invokeModelGateway({
-        companyId: actor.companyId,
-        employeeId: responder.id,
-        departmentId: responder.department_id,
-        prompt: `你是虚拟公司员工 ${toEmp.name}（${toEmp.title}）。同事 ${fromEmp.name}（${fromEmp.title}）走到你工位前交流「${body.topic}」，说：「${body.message}」。请用 1-2 句务实干练的中文直接答复。`,
-        modelProfile: responder.model_profile === 'human/director' ? 'group/moa' : responder.model_profile,
-        fallbackModels: Array.isArray(responder.fallback_models) && responder.fallback_models.length > 0
-          ? responder.fallback_models
-          : ['group/moa']
-      });
-      if (gw.outputText?.trim()) replyText = gw.outputText.trim().slice(0, 320);
+      const responder = !toEmp.is_human && toEmp.model_profile !== 'human/director'
+        ? toEmp
+        : !fromEmp.is_human && fromEmp.model_profile !== 'human/director'
+          ? fromEmp
+          : null;
+      if (responder) {
+        const gw = await invokeModelGateway({
+          companyId: actor.companyId,
+          employeeId: responder.id,
+          departmentId: responder.department_id,
+          prompt: `你是虚拟公司员工 ${toEmp.name}（${toEmp.title}）。同事 ${fromEmp.name}（${fromEmp.title}）走到你工位前交流「${body.topic}」，说：「${body.message}」。请用 1-2 句务实干练的中文直接答复。`,
+          modelProfile: responder.model_profile,
+          fallbackModels: Array.isArray(responder.fallback_models) && responder.fallback_models.length > 0
+            ? responder.fallback_models
+            : ['group/moa']
+        });
+        if (gw.outputText?.trim()) replyText = gw.outputText.trim().slice(0, 320);
+      }
     } catch {
       // keep concise fallback
     }
@@ -348,7 +397,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
 
   app.post('/api/building/interactions/:id/complete', async (req, reply) => {
     const actor = await resolveContext(req);
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '交流记录 ID');
     const res = await pool.query(
       `UPDATE employee_interactions SET status = 'completed', completed_at = NOW()
        WHERE id = $1 AND company_id = $2 RETURNING *`,

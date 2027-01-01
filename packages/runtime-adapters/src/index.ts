@@ -712,7 +712,8 @@ export class OpenMausBotAdapter implements BotRuntimeAdapter {
       await this.store?.upsert({
         idempotencyKey: input.idempotencyKey,
         companyId: input.companyId,
-        workOrderId: input.workOrderId,
+        workOrderId: input.workOrderId ?? null,
+        workflowRunId: input.workflowRunId ?? null,
         employeeId: input.employeeId,
         adapter: 'openmausbot',
         taskRef,

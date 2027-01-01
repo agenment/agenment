@@ -8,6 +8,7 @@ import {
 import { pool, withTx } from '../db/pool.js';
 import { requireRoles, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
+import { assertUuidParam } from '../lib/tenant.js';
 
 export async function registerCompanyRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/companies', async () => {
@@ -47,9 +48,9 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
       await client.query(
         `INSERT INTO approval_policies (company_id, action_type, display_name, description, require_boss_approval)
          VALUES
-         ($1, 'external_message', '对外发送邮件与外部消息', '发送外部消息前需老板批准', TRUE),
-         ($1, 'code_merge', '合并代码', '合并主干分支前需老板批准', TRUE),
-         ($1, 'spend_money', '花钱采购与扩容', '任何付费动作需老板批准', TRUE)`,
+         ($1, 'external_message', '对外发送邮件与外部消息', '发送外部消息前需总监批准', TRUE),
+         ($1, 'code_merge', '合并代码', '合并主干分支前需总监批准', TRUE),
+         ($1, 'spend_money', '花钱采购与扩容', '任何付费动作需总监批准', TRUE)`,
         [company.id]
       );
 
@@ -83,6 +84,18 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
             await client.query(`UPDATE employees SET manager_id = $1 WHERE id = $2`, [empMap.get(p.managerCode)!, empMap.get(p.code)!]);
           }
         }
+        // Emit initial online heartbeats so newly provisioned 19-position companies start online
+        for (const p of PRESET_19_POSITIONS) {
+          const empId = empMap.get(p.code)!;
+          await appendLedgerEvent({
+            companyId: company.id,
+            eventType: 'employee.heartbeat',
+            actorId: empId,
+            entityType: 'employee',
+            entityId: empId,
+            payload: { source: 'company_bootstrap', status: 'online' }
+          }, client);
+        }
       } else {
         await client.query(
           `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1, 'executive', '决策层', 1, 1)`,
@@ -107,7 +120,13 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
   app.patch('/api/companies/:id/settings', async (req, reply) => {
     const actor = await resolveContext(req);
     if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
-    const { id } = req.params as { id: string };
+    const id = assertUuidParam((req.params as { id: string }).id, '公司 ID');
+    if (id !== actor.companyId) {
+      return reply.code(403).send({
+        error: 'cross_company_forbidden',
+        message: '无权修改其他公司的配置，请先切换至目标公司上下文'
+      });
+    }
     const schema = z.object({
       runtimeAdapter: z.enum(['openmausbot', 'openma']).optional(),
       workstationProvider: z.enum(['pve', 'docker', 'local-sandbox']).optional(),

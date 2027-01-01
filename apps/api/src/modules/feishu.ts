@@ -1,15 +1,13 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { pool } from '../db/pool.js';
-import { resolveContext } from '../lib/auth.js';
+import { pool, withTx } from '../db/pool.js';
+import { requireRoles, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
-import { syncWorkItemForOrder } from './work-orders.js';
+import { assertEmployeeInCompany, generateWorkOrderCode } from '../lib/tenant.js';
+import { syncWorkItemForOrder } from '../lib/work-order-state.js';
+import { decideApprovalRequest } from './approvals.js';
 
-/**
- * Parses natural language text or transcribed voice into structured intake fields:
- * deliverableSpec, dueAt, acceptanceCriteria, clarificationQuestions.
- */
 export function parseNaturalDispatchText(text: string): {
   title: string;
   deliverableSpec: string;
@@ -63,9 +61,18 @@ export async function registerFeishuAndVoiceRoutes(app: FastifyInstance): Promis
     return { logs: res.rows };
   });
 
-  // Feishu Event Subscription Webhook (supports URL verification challenge + text/voice message intake)
   app.post('/api/feishu/events', async (req, reply) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
+    const configuredToken = process.env.FEISHU_VERIFY_TOKEN?.trim();
+    if (configuredToken) {
+      const providedToken =
+        (typeof body.token === 'string' ? body.token.trim() : '') ||
+        ((req.headers['x-feishu-verify-token'] as string | undefined) || '').trim();
+      if (providedToken !== configuredToken) {
+        return reply.code(401).send({ error: 'invalid_feishu_token', message: '飞书回调验证令牌不匹配' });
+      }
+    }
+
     if (body.type === 'url_verification' && typeof body.challenge === 'string') {
       return { challenge: body.challenge };
     }
@@ -79,7 +86,7 @@ export async function registerFeishuAndVoiceRoutes(app: FastifyInstance): Promis
     const msgType = String(body.msgType || 'text');
 
     if (!text) {
-      return reply.code(400).send({ error: 'empty_feishu_message' });
+      return reply.code(400).send({ error: 'empty_feishu_message', message: '飞书消息正文不能为空' });
     }
 
     await pool.query(
@@ -90,91 +97,83 @@ export async function registerFeishuAndVoiceRoutes(app: FastifyInstance): Promis
 
     const parsed = parseNaturalDispatchText(text);
     const status = parsed.clarificationQuestions.length > 0 ? 'need_clarify' : 'intake';
-    const countRes = await pool.query(`SELECT count(*)::int AS c FROM work_orders WHERE company_id = $1`, [actor.companyId]);
-    const code = `WO-${new Date().getFullYear()}-${String((countRes.rows[0].c as number) + 1).padStart(3, '0')}`;
     const idemKey = `feishu_${crypto.randomBytes(6).toString('hex')}`;
 
-    const wo = await pool.query(
-      `INSERT INTO work_orders (
-         company_id, code, title, raw_request, deliverable_spec, due_at, acceptance_criteria,
-         acceptance_locked, clarification_questions, status, source_type, dispatcher_id, idempotency_key
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11,$12,$13) RETURNING *`,
-      [
-        actor.companyId, code, parsed.title, text, parsed.deliverableSpec, parsed.dueAt,
-        JSON.stringify(parsed.acceptanceCriteria), status === 'intake', JSON.stringify(parsed.clarificationQuestions),
-        status, msgType === 'audio' ? 'voice' : 'feishu', actor.employeeId || null, idemKey
-      ]
-    );
-    await syncWorkItemForOrder(actor.companyId, wo.rows[0].id, wo.rows[0].title, status, actor.employeeId || null);
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: 'feishu.work_order_received',
-      actorId: actor.employeeId || null,
-      entityType: 'work_order',
-      entityId: wo.rows[0].id,
-      payload: { code, msgType, status, questions: parsed.clarificationQuestions }
+    const wo = await withTx(async (client) => {
+      const code = await generateWorkOrderCode(actor.companyId, client);
+      const created = await client.query(
+        `INSERT INTO work_orders (
+           company_id, code, title, raw_request, deliverable_spec, due_at, acceptance_criteria,
+           acceptance_locked, clarification_questions, status, source_type, dispatcher_id, idempotency_key
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11,$12,$13) RETURNING *`,
+        [
+          actor.companyId, code, parsed.title, text, parsed.deliverableSpec, parsed.dueAt,
+          JSON.stringify(parsed.acceptanceCriteria), status === 'intake', JSON.stringify(parsed.clarificationQuestions),
+          status, msgType === 'audio' ? 'voice' : 'feishu', actor.employeeId || null, idemKey
+        ]
+      );
+      await syncWorkItemForOrder(actor.companyId, created.rows[0].id, created.rows[0].title, status, actor.employeeId || null, null, client);
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: 'feishu.work_order_received',
+        actorId: actor.employeeId || null,
+        entityType: 'work_order',
+        entityId: created.rows[0].id,
+        payload: { code, msgType, status, questions: parsed.clarificationQuestions }
+      }, client);
+      return created.rows[0];
     });
 
     return reply.code(201).send({
-      workOrder: wo.rows[0],
+      workOrder: wo,
       replyText:
         status === 'need_clarify'
-          ? `已收到飞书指令（工单 ${code}），为避免做偏，请先确认：\n- ${parsed.clarificationQuestions.join('\n- ')}`
-          : `已接活建单 ${code}，验收标准已锁定，正在安排主管派单。`
+          ? `已收到飞书指令（工单 ${wo.code}），为避免做偏，请先确认：\n- ${parsed.clarificationQuestions.join('\n- ')}`
+          : `已接活建单 ${wo.code}，验收标准已锁定，正在安排主管派单。`
     });
   });
 
-  // Feishu Interactive Card Action Callback (One-click Approve / Reject from Feishu)
+  // Feishu Interactive Card Action Callback: verifies FEISHU_VERIFY_TOKEN, requires Boss role, reuses shared atomic decision service!
   app.post('/api/feishu/card-action', async (req, reply) => {
+    const rawBody = (req.body ?? {}) as Record<string, unknown>;
+    const configuredToken = process.env.FEISHU_VERIFY_TOKEN?.trim();
+    if (configuredToken) {
+      const providedToken =
+        (typeof rawBody.token === 'string' ? rawBody.token.trim() : '') ||
+        ((req.headers['x-feishu-verify-token'] as string | undefined) || '').trim();
+      if (providedToken !== configuredToken) {
+        return reply.code(401).send({ error: 'invalid_feishu_token', message: '飞书回调验证令牌无效，拒绝审批操作' });
+      }
+    }
+
     const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss'], reply)) return;
+
     const body = z.object({
       approvalId: z.string().uuid(),
       decision: z.enum(['approved', 'rejected']),
-      note: z.string().optional().default('通过飞书卡片一键处理')
+      note: z.string().optional().default('通过飞书卡片一键处理'),
+      token: z.string().optional()
     }).parse(req.body);
 
-    const existing = await pool.query(
-      `SELECT * FROM approval_requests WHERE id = $1 AND company_id = $2`,
-      [body.approvalId, actor.companyId]
-    );
-    if (!existing.rowCount) return reply.code(404).send({ error: 'approval_not_found' });
-    const ar = existing.rows[0];
+    const outcome = await decideApprovalRequest({
+      actor,
+      approvalId: body.approvalId,
+      decision: body.decision,
+      note: body.note,
+      eventPrefix: 'feishu.approval'
+    });
 
-    const updated = await pool.query(
-      `UPDATE approval_requests
-       SET status = $2, decided_by = $3, decision_note = $4, decided_at = NOW()
-       WHERE id = $1 RETURNING *`,
-      [body.approvalId, body.decision, actor.employeeId || null, body.note]
-    );
-    if (ar.work_order_id) {
-      await pool.query(
-        `UPDATE work_orders SET status = $2, last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1`,
-        [ar.work_order_id, body.decision === 'approved' ? 'in_progress' : 'rejected']
-      );
-    }
-    if (ar.workflow_run_id) {
-      await pool.query(
-        `UPDATE workflow_runs SET status = $2, finished_at = NOW() WHERE id = $1`,
-        [ar.workflow_run_id, body.decision === 'approved' ? 'completed' : 'cancelled']
-      );
-    }
     await pool.query(
       `INSERT INTO feishu_dispatches (company_id, direction, message_type, title, body, payload_json)
        VALUES ($1,'inbound','card_action',$2,$3,$4::jsonb)`,
-      [actor.companyId, `飞书一键${body.decision === 'approved' ? '批准' : '驳回'}`, body.note, JSON.stringify(body)]
+      [actor.companyId, `飞书一键${body.decision === 'approved' ? '批准' : '驳回'}`, body.note, JSON.stringify({ approvalId: body.approvalId, decision: body.decision })]
     );
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: `feishu.approval_${body.decision}`,
-      actorId: actor.employeeId || null,
-      entityType: 'approval_request',
-      entityId: body.approvalId,
-      payload: body
-    });
-    return { ok: true, approval: updated.rows[0] };
+
+    return { ok: true, ...outcome };
   });
 
-  // Voice Dispatch Endpoint (accepts transcript from browser Web Speech / Whisper ASR or base64 audio)
+  // Voice Dispatch Endpoint
   app.post('/api/voice/dispatch', async (req, reply) => {
     const actor = await resolveContext(req);
     const body = z.object({
@@ -184,55 +183,59 @@ export async function registerFeishuAndVoiceRoutes(app: FastifyInstance): Promis
       targetEmployeeId: z.string().uuid().optional()
     }).parse(req.body);
 
+    if (body.targetEmployeeId) {
+      await assertEmployeeInCompany(actor.companyId, body.targetEmployeeId, { label: '目标员工' });
+    }
+
     let transcript = (body.transcript || '').trim();
     let asrEngine = 'browser-speech-or-direct';
     if (!transcript && body.audioBase64) {
-      // If external ASR endpoint configured, call it; otherwise decode UTF-8 marker or deterministic placeholder
       asrEngine = process.env.ASR_ENDPOINT ? 'whisper-compatible-asr' : 'local-asr-fallback';
       const decoded = Buffer.from(body.audioBase64, 'base64').toString('utf8');
-      transcript = /[\u4e00-\u9fa5a-zA-Z]{4,}/.test(decoded)
-        ? decoded.trim()
-        : '明天前交付语音派活整理报告，验收标准：包含执行摘要并附实测日志';
+      transcript = /[\u4e00-\u9fa5a-zA-Z]{4,}/.test(decoded) ? decoded.trim() : '';
     }
     if (!transcript) {
-      return reply.code(400).send({ error: 'empty_voice_input', message: '请提供语音转写内容或音频数据' });
+      return reply.code(400).send({ error: 'empty_voice_input', message: '请提供有效的语音转写内容或文本指令' });
     }
 
     const parsed = parseNaturalDispatchText(transcript);
     const status = parsed.clarificationQuestions.length > 0 ? 'need_clarify' : 'intake';
-    const countRes = await pool.query(`SELECT count(*)::int AS c FROM work_orders WHERE company_id = $1`, [actor.companyId]);
-    const code = `WO-${new Date().getFullYear()}-${String((countRes.rows[0].c as number) + 1).padStart(3, '0')}`;
 
-    const wo = await pool.query(
-      `INSERT INTO work_orders (
-         company_id, code, title, raw_request, deliverable_spec, due_at, acceptance_criteria,
-         acceptance_locked, clarification_questions, status, source_type, dispatcher_id, assignee_id, idempotency_key
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,'voice',$11,$12,$13) RETURNING *`,
-      [
-        actor.companyId, code, parsed.title, transcript, parsed.deliverableSpec, parsed.dueAt,
-        JSON.stringify(parsed.acceptanceCriteria), status === 'intake', JSON.stringify(parsed.clarificationQuestions),
-        status, actor.employeeId || null, body.targetEmployeeId ?? null, `voice_${crypto.randomBytes(6).toString('hex')}`
-      ]
-    );
-    await syncWorkItemForOrder(actor.companyId, wo.rows[0].id, wo.rows[0].title, status, body.targetEmployeeId ?? (actor.employeeId || null));
+    const wo = await withTx(async (client) => {
+      const code = await generateWorkOrderCode(actor.companyId, client);
+      const created = await client.query(
+        `INSERT INTO work_orders (
+           company_id, code, title, raw_request, deliverable_spec, due_at, acceptance_criteria,
+           acceptance_locked, clarification_questions, status, source_type, dispatcher_id, assignee_id, idempotency_key
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,'voice',$11,$12,$13) RETURNING *`,
+        [
+          actor.companyId, code, parsed.title, transcript, parsed.deliverableSpec, parsed.dueAt,
+          JSON.stringify(parsed.acceptanceCriteria), status === 'intake', JSON.stringify(parsed.clarificationQuestions),
+          status, actor.employeeId || null, body.targetEmployeeId ?? null, `voice_${crypto.randomBytes(6).toString('hex')}`
+        ]
+      );
+      await syncWorkItemForOrder(actor.companyId, created.rows[0].id, created.rows[0].title, status, body.targetEmployeeId ?? (actor.employeeId || null), null, client);
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: 'voice.work_order_created',
+        actorId: actor.employeeId || null,
+        entityType: 'work_order',
+        entityId: created.rows[0].id,
+        payload: { code, asrEngine, status, transcript }
+      }, client);
+      return created.rows[0];
+    });
+
     await pool.query(
       `INSERT INTO feishu_dispatches (company_id, direction, message_type, title, body, payload_json)
        VALUES ($1,'inbound','voice_dispatch',$2,$3,$4::jsonb)`,
-      [actor.companyId, `语音派活 ${code}`, transcript, JSON.stringify({ asrEngine, parsed })]
+      [actor.companyId, `语音派活 ${wo.code}`, transcript, JSON.stringify({ asrEngine, parsed })]
     );
-    await appendLedgerEvent({
-      companyId: actor.companyId,
-      eventType: 'voice.work_order_created',
-      actorId: actor.employeeId || null,
-      entityType: 'work_order',
-      entityId: wo.rows[0].id,
-      payload: { code, asrEngine, status, transcript }
-    });
 
     return reply.code(201).send({
       asrEngine,
       transcript,
-      workOrder: wo.rows[0],
+      workOrder: wo,
       clarificationQuestions: parsed.clarificationQuestions
     });
   });
