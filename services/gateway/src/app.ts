@@ -18,6 +18,8 @@ export interface GatewayConfig {
   artifactVaultUrl: string;
   runtimeExecUrl: string;
   orgDirectoryUrl: string;
+  collabChannelUrl: string;
+  orchestrationUrl: string;
   coreApiUrl: string;
   redisUrl?: string;
   tenantRateLimitPerMin?: number;
@@ -102,9 +104,27 @@ export function resolveUpstreamTarget(pathname: string, cfg: GatewayConfig): { s
     pathname.startsWith('/api/runtime/worktrees/') ||
     pathname === '/api/runtime/gates' ||
     pathname.startsWith('/api/runtime/gates/') ||
+    pathname === '/api/runtime/queue' ||
+    pathname.startsWith('/api/runtime/queue/') ||
+    pathname.startsWith('/api/runtime/sessions/') ||
+    pathname.startsWith('/api/runtime/handoffs/') ||
     /^\/api\/runtime\/work-orders\/[^/]+\/run-gates/.test(pathname)
   ) {
     return { service: 'runtime-exec-svc', baseUrl: cfg.runtimeExecUrl };
+  }
+
+  if (
+    pathname === '/api/channels' ||
+    pathname.startsWith('/api/channels/') ||
+    pathname === '/api/discussions' ||
+    pathname.startsWith('/api/discussions/') ||
+    /^\/api\/work-orders\/[^/]+\/comments$/.test(pathname)
+  ) {
+    return { service: 'collab-channel-svc', baseUrl: cfg.collabChannelUrl };
+  }
+
+  if (pathname.startsWith('/api/orchestration/')) {
+    return { service: 'orchestration-svc', baseUrl: cfg.orchestrationUrl };
   }
 
   if (
@@ -142,6 +162,8 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
     artifactVaultUrl: (configInput?.artifactVaultUrl || process.env.ARTIFACT_VAULT_URL || coreApiUrl).replace(/\/$/, ''),
     runtimeExecUrl: (configInput?.runtimeExecUrl || process.env.RUNTIME_EXEC_URL || coreApiUrl).replace(/\/$/, ''),
     orgDirectoryUrl: (configInput?.orgDirectoryUrl || process.env.ORG_DIRECTORY_URL || coreApiUrl).replace(/\/$/, ''),
+    collabChannelUrl: (configInput?.collabChannelUrl || process.env.COLLAB_CHANNEL_URL || coreApiUrl).replace(/\/$/, ''),
+    orchestrationUrl: (configInput?.orchestrationUrl || process.env.ORCHESTRATION_URL || coreApiUrl).replace(/\/$/, ''),
     coreApiUrl,
     redisUrl: configInput?.redisUrl ?? process.env.REDIS_URL,
     tenantRateLimitPerMin: configInput?.tenantRateLimitPerMin ?? Number(process.env.GATEWAY_TENANT_RPM || 1200),
@@ -186,6 +208,12 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
   }
   if (cfg.orgDirectoryUrl !== cfg.coreApiUrl) {
     checks.push({ name: 'org-directory-svc', check: () => checkUpstream(cfg.orgDirectoryUrl) });
+  }
+  if (cfg.collabChannelUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'collab-channel-svc', check: () => checkUpstream(cfg.collabChannelUrl) });
+  }
+  if (cfg.orchestrationUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'orchestration-svc', check: () => checkUpstream(cfg.orchestrationUrl) });
   }
 
   registerServiceProbes(app, {

@@ -19,6 +19,8 @@ COPY services/ledger-realtime/package.json ./services/ledger-realtime/
 COPY services/artifact-vault/package.json ./services/artifact-vault/
 COPY services/runtime-exec/package.json ./services/runtime-exec/
 COPY services/org-directory/package.json ./services/org-directory/
+COPY services/collab-channel/package.json ./services/collab-channel/
+COPY services/orchestration/package.json ./services/orchestration/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -41,6 +43,8 @@ COPY services/ledger-realtime/package.json ./services/ledger-realtime/
 COPY services/artifact-vault/package.json ./services/artifact-vault/
 COPY services/runtime-exec/package.json ./services/runtime-exec/
 COPY services/org-directory/package.json ./services/org-directory/
+COPY services/collab-channel/package.json ./services/collab-channel/
+COPY services/orchestration/package.json ./services/orchestration/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/

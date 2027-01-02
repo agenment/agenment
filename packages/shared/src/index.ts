@@ -12,7 +12,9 @@ export type WorkOrderStatus =
   | 'escalated'
   | 'in_review'
   | 'delivered'
-  | 'rejected';
+  | 'rejected'
+  | 'on_hold'
+  | 'cancelled';
 
 export type WorkItemType = 'task' | 'event' | 'goal' | 'work_order';
 
@@ -320,15 +322,17 @@ export interface WorkflowGraph {
 }
 
 export const WORK_ORDER_TRANSITIONS: Record<WorkOrderStatus, WorkOrderStatus[]> = {
-  intake: ['need_clarify', 'dispatched'],
-  need_clarify: ['dispatched'],
-  dispatched: ['in_progress', 'escalated'],
-  in_progress: ['waiting_approval', 'escalated', 'in_review'],
-  waiting_approval: ['in_progress', 'rejected'],
-  escalated: ['in_progress', 'dispatched', 'rejected'],
-  in_review: ['delivered', 'rejected'],
-  rejected: ['dispatched', 'in_progress'],
-  delivered: []
+  intake: ['need_clarify', 'dispatched', 'in_progress', 'on_hold', 'cancelled'],
+  need_clarify: ['intake', 'dispatched', 'on_hold', 'cancelled'],
+  dispatched: ['in_progress', 'escalated', 'on_hold', 'cancelled'],
+  in_progress: ['waiting_approval', 'escalated', 'in_review', 'on_hold', 'cancelled'],
+  waiting_approval: ['in_progress', 'rejected', 'on_hold', 'cancelled'],
+  escalated: ['in_progress', 'dispatched', 'rejected', 'on_hold', 'cancelled'],
+  in_review: ['delivered', 'rejected', 'on_hold'],
+  rejected: ['dispatched', 'in_progress', 'on_hold', 'cancelled'],
+  on_hold: ['intake', 'dispatched', 'in_progress', 'cancelled'],
+  delivered: [],
+  cancelled: []
 };
 
 export function canTransitionWorkOrder(from: WorkOrderStatus, to: WorkOrderStatus): boolean {

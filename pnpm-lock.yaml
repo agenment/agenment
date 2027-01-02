@@ -20,12 +20,18 @@ importers:
       '@agenment/artifact-vault':
         specifier: workspace:*
         version: link:../../services/artifact-vault
+      '@agenment/collab-channel':
+        specifier: workspace:*
+        version: link:../../services/collab-channel
       '@agenment/identity-auth':
         specifier: workspace:*
         version: link:../../services/identity-auth
       '@agenment/ledger-realtime':
         specifier: workspace:*
         version: link:../../services/ledger-realtime
+      '@agenment/orchestration':
+        specifier: workspace:*
+        version: link:../../services/orchestration
       '@agenment/org-directory':
         specifier: workspace:*
         version: link:../../services/org-directory
@@ -197,6 +203,34 @@ importers:
         specifier: ^8.11.11
         version: 8.23.1
 
+  services/collab-channel:
+    dependencies:
+      '@agenment/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@agenment/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      '@fastify/cors':
+        specifier: ^11.0.1
+        version: 11.4.3
+      fastify:
+        specifier: ^5.3.2
+        version: 5.12.10
+      pg:
+        specifier: ^8.14.1
+        version: 8.23.1
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.10
+        version: 22.20.8
+      '@types/pg':
+        specifier: ^8.11.11
+        version: 8.23.1
+
   services/gateway:
     dependencies:
       '@agenment/service-kit':
@@ -267,6 +301,34 @@ importers:
       '@fastify/websocket':
         specifier: ^11.1.0
         version: 11.3.8
+      fastify:
+        specifier: ^5.3.2
+        version: 5.12.10
+      pg:
+        specifier: ^8.14.1
+        version: 8.23.1
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.10
+        version: 22.20.8
+      '@types/pg':
+        specifier: ^8.11.11
+        version: 8.23.1
+
+  services/orchestration:
+    dependencies:
+      '@agenment/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@agenment/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      '@fastify/cors':
+        specifier: ^11.0.1
+        version: 11.4.3
       fastify:
         specifier: ^5.3.2
         version: 5.12.10

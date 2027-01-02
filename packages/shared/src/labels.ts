@@ -27,7 +27,9 @@ export const WORK_ORDER_STATUS_LABELS: Record<WorkOrderStatus, string> = {
   escalated: '卡住喊人',
   in_review: '检查中',
   delivered: '已交付',
-  rejected: '已打回'
+  rejected: '已打回',
+  on_hold: '已暂缓',
+  cancelled: '已取消'
 };
 
 export function formatWorkOrderStatus(status: string): string {

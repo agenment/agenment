@@ -17,6 +17,7 @@ import {
   writeAndCommitInWorktree
 } from './git-worktree.js';
 import { executeRoleQualityGates, type GateProfile } from './quality-gates.js';
+import { registerFifoAndHandoffRoutes } from './fifo-handoff.js';
 
 export interface RuntimeExecDeps {
   pool: pg.Pool;
@@ -393,4 +394,7 @@ export async function registerRuntimeExecRoutes(app: FastifyInstance, deps: Runt
     );
     return { gateRuns: res.rows };
   });
+
+  // 8. FIFO Task Queue, Interruptible/Steerable/E-Stop Sessions & Human Handoff Protocol
+  await registerFifoAndHandoffRoutes(app, pool);
 }
