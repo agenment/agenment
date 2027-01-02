@@ -142,49 +142,47 @@ spec:
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: minio
+  name: s3
   namespace: agenment
 spec:
-  serviceName: minio
+  serviceName: s3
   replicas: 1
   selector:
     matchLabels:
-      app: minio
+      app: s3
   template:
     metadata:
       labels:
-        app: minio
+        app: s3
     spec:
       containers:
-        - name: minio
-          image: minio/minio:RELEASE.2025-02-28T09-55-16Z
-          args: ["server", "/data", "--console-address", ":9001"]
+        - name: s3
+          image: rustfs/rustfs:latest
+          args: ["/data"]
           ports:
             - containerPort: 9000
-            - containerPort: 9001
           env:
-            - name: MINIO_ROOT_USER
+            - name: RUSTFS_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
                   name: agenment-secrets
                   key: S3_ACCESS_KEY
-            - name: MINIO_ROOT_PASSWORD
+            - name: RUSTFS_SECRET_KEY
               valueFrom:
                 secretKeyRef:
                   name: agenment-secrets
                   key: S3_SECRET_KEY
           readinessProbe:
-            httpGet:
-              path: /minio/health/live
+            tcpSocket:
               port: 9000
             initialDelaySeconds: 5
             periodSeconds: 10
           volumeMounts:
-            - name: minio-data
+            - name: s3-data
               mountPath: /data
   volumeClaimTemplates:
     - metadata:
-        name: minio-data
+        name: s3-data
       spec:
         accessModes: ["ReadWriteOnce"]
         resources:
@@ -194,15 +192,12 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: minio
+  name: s3
   namespace: agenment
 spec:
   selector:
-    app: minio
+    app: s3
   ports:
     - name: s3
       port: 9000
       targetPort: 9000
-    - name: console
-      port: 9001
-      targetPort: 9001

@@ -324,13 +324,15 @@ export async function createObjectStore(opts?: {
   if (endpoint) {
     const s3 = new S3CompatibleObjectStore({
       endpoint,
-      accessKey: (opts?.accessKey ?? process.env.S3_ACCESS_KEY ?? 'agenment_minio').trim(),
-      secretKey: (opts?.secretKey ?? process.env.S3_SECRET_KEY ?? 'agenment_minio_secret').trim(),
+      accessKey: (opts?.accessKey ?? process.env.S3_ACCESS_KEY ?? 'agenment_s3').trim(),
+      secretKey: (opts?.secretKey ?? process.env.S3_SECRET_KEY ?? 'agenment_s3_secret').trim(),
       bucket,
       region: (opts?.region ?? process.env.S3_REGION ?? 'us-east-1').trim()
     });
-    const ok = await s3.healthCheck();
-    if (ok) return s3;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      if (await s3.healthCheck()) return s3;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
   }
   const cas = new LocalCasObjectStore(opts?.localCasDir ?? process.env.ARTIFACT_CAS_DIR, bucket);
   await cas.ensureBucket();

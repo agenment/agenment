@@ -245,9 +245,9 @@ jobs:
           docker run -d --name agenment-ci-nats --network agenment-ci-net --network-alias nats \
             nats:2-alpine -js -m 8222
 
-          docker run -d --name agenment-ci-minio --network agenment-ci-net --network-alias minio \
-            -e MINIO_ROOT_USER=agenment_minio -e MINIO_ROOT_PASSWORD=agenment_minio_secret \
-            minio/minio:RELEASE.2025-02-28T09-55-16Z server /data
+          docker run -d --name agenment-ci-s3 --network agenment-ci-net --network-alias s3 \
+            -e RUSTFS_ACCESS_KEY=agenment_s3 -e RUSTFS_SECRET_KEY=agenment_s3_secret \
+            rustfs/rustfs:latest /data
 
           for i in $(seq 1 40); do
             if docker exec -e PGPASSWORD=agenment_ci_pass agenment-ci-postgres \
@@ -286,7 +286,7 @@ jobs:
 
           docker run -d --name agenment-ci-artifact --network agenment-ci-net --network-alias artifact-vault \
             -e PORT=3104 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
-            -e S3_ENDPOINT=http://minio:9000 -e S3_ACCESS_KEY=agenment_minio -e S3_SECRET_KEY=agenment_minio_secret \
+            -e S3_ENDPOINT=http://s3:9000 -e S3_ACCESS_KEY=agenment_s3 -e S3_SECRET_KEY=agenment_s3_secret \
             -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-artifact-vault:ci
 
@@ -367,7 +367,7 @@ jobs:
       - name: Clean up smoke test containers
         if: always()
         run: |
-          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-org agenment-ci-runtime agenment-ci-artifact agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-minio agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
+          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-org agenment-ci-runtime agenment-ci-artifact agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-s3 agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
           docker network rm agenment-ci-net >/dev/null 2>&1 || true
 
   publish:
