@@ -30,7 +30,7 @@ export type WorkflowNodeType =
   | 'boss_approval'
   | 'end';
 
-export type RuntimeAdapterName = 'openmausbot' | 'openma';
+export type RuntimeAdapterName = 'openmausbot' | 'openma' | 'acp' | 'claude-code' | 'codex-cli' | 'opencode';
 
 export type WorkstationProviderName = 'pve' | 'docker' | 'local-sandbox';
 

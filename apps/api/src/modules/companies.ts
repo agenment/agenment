@@ -144,7 +144,7 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
       });
     }
     const schema = z.object({
-      runtimeAdapter: z.enum(['openmausbot', 'openma']).optional(),
+      runtimeAdapter: z.enum(['openmausbot', 'openma', 'acp', 'claude-code', 'codex-cli', 'opencode']).optional(),
       workstationProvider: z.enum(['pve', 'docker', 'local-sandbox']).optional(),
       egressStrictMode: z.boolean().optional(),
       blockedEgressHosts: z.array(z.string()).optional(),

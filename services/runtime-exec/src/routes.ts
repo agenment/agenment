@@ -18,6 +18,7 @@ import {
 } from './git-worktree.js';
 import { executeRoleQualityGates, type GateProfile } from './quality-gates.js';
 import { registerFifoAndHandoffRoutes } from './fifo-handoff.js';
+import { registerVirtualDesktopRoutes } from './desktop-sandbox.js';
 
 export interface RuntimeExecDeps {
   pool: pg.Pool;
@@ -397,4 +398,7 @@ export async function registerRuntimeExecRoutes(app: FastifyInstance, deps: Runt
 
   // 8. FIFO Task Queue, Interruptible/Steerable/E-Stop Sessions & Human Handoff Protocol
   await registerFifoAndHandoffRoutes(app, pool);
+
+  // 9. Persistent Observable & Human-Takeover-Able Virtual Desktop & Browser Sandboxes
+  await registerVirtualDesktopRoutes(app, pool);
 }

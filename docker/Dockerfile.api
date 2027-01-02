@@ -18,6 +18,9 @@ COPY services/runtime-exec/package.json ./services/runtime-exec/
 COPY services/org-directory/package.json ./services/org-directory/
 COPY services/collab-channel/package.json ./services/collab-channel/
 COPY services/orchestration/package.json ./services/orchestration/
+COPY services/knowledge-memory/package.json ./services/knowledge-memory/
+COPY services/model-gateway/package.json ./services/model-gateway/
+COPY services/integration-bridge/package.json ./services/integration-bridge/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -41,6 +44,9 @@ COPY services/runtime-exec/package.json ./services/runtime-exec/
 COPY services/org-directory/package.json ./services/org-directory/
 COPY services/collab-channel/package.json ./services/collab-channel/
 COPY services/orchestration/package.json ./services/orchestration/
+COPY services/knowledge-memory/package.json ./services/knowledge-memory/
+COPY services/model-gateway/package.json ./services/model-gateway/
+COPY services/integration-bridge/package.json ./services/integration-bridge/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -61,6 +67,9 @@ RUN pnpm --filter @agenment/shared run build \
  && pnpm --filter @agenment/org-directory run build \
  && pnpm --filter @agenment/collab-channel run build \
  && pnpm --filter @agenment/orchestration run build \
+ && pnpm --filter @agenment/knowledge-memory run build \
+ && pnpm --filter @agenment/model-gateway run build \
+ && pnpm --filter @agenment/integration-bridge run build \
  && pnpm --filter @agenment/api run build
 
 FROM node:22-alpine AS runtime
@@ -84,6 +93,9 @@ COPY --from=builder /app/services/runtime-exec/dist ./services/runtime-exec/dist
 COPY --from=builder /app/services/org-directory/dist ./services/org-directory/dist
 COPY --from=builder /app/services/collab-channel/dist ./services/collab-channel/dist
 COPY --from=builder /app/services/orchestration/dist ./services/orchestration/dist
+COPY --from=builder /app/services/knowledge-memory/dist ./services/knowledge-memory/dist
+COPY --from=builder /app/services/model-gateway/dist ./services/model-gateway/dist
+COPY --from=builder /app/services/integration-bridge/dist ./services/integration-bridge/dist
 COPY --from=builder /app/apps/api/dist ./apps/api/dist
 EXPOSE 3100 3103
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

@@ -6,7 +6,10 @@ import { ZodError } from 'zod';
 import { registerArtifactVaultRoutes } from '@agenment/artifact-vault';
 import { registerCollabChannelRoutes } from '@agenment/collab-channel';
 import { registerIdentityAuthRoutes } from '@agenment/identity-auth';
+import { registerIntegrationBridgeRoutes } from '@agenment/integration-bridge';
+import { registerKnowledgeMemoryRoutes } from '@agenment/knowledge-memory';
 import { registerLedgerRealtimeRoutes } from '@agenment/ledger-realtime';
+import { registerModelGatewayPolicyRoutes } from '@agenment/model-gateway';
 import { registerOrchestrationRoutes } from '@agenment/orchestration';
 import { registerOrgDirectoryRoutes } from '@agenment/org-directory';
 import { RuntimeAdapterRegistry } from '@agenment/runtime-adapters';
@@ -167,6 +170,9 @@ export async function buildApp(): Promise<BuiltApp> {
     await registerArtifactVaultRoutes(app, { pool, store: objectStore });
     await registerCollabChannelRoutes(app, { pool });
     await registerOrchestrationRoutes(app, { pool });
+    await registerKnowledgeMemoryRoutes(app, { pool });
+    await registerModelGatewayPolicyRoutes(app, { pool });
+    await registerIntegrationBridgeRoutes(app, { pool });
     await registerRuntimeExecRoutes(app, { pool });
     await registerOrgDirectoryRoutes(app, {
       pool,

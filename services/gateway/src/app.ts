@@ -20,6 +20,9 @@ export interface GatewayConfig {
   orgDirectoryUrl: string;
   collabChannelUrl: string;
   orchestrationUrl: string;
+  knowledgeMemoryUrl: string;
+  modelGatewayUrl: string;
+  integrationBridgeUrl: string;
   coreApiUrl: string;
   redisUrl?: string;
   tenantRateLimitPerMin?: number;
@@ -108,6 +111,8 @@ export function resolveUpstreamTarget(pathname: string, cfg: GatewayConfig): { s
     pathname.startsWith('/api/runtime/queue/') ||
     pathname.startsWith('/api/runtime/sessions/') ||
     pathname.startsWith('/api/runtime/handoffs/') ||
+    pathname === '/api/runtime/desktops' ||
+    pathname.startsWith('/api/runtime/desktops/') ||
     /^\/api\/runtime\/work-orders\/[^/]+\/run-gates/.test(pathname)
   ) {
     return { service: 'runtime-exec-svc', baseUrl: cfg.runtimeExecUrl };
@@ -125,6 +130,26 @@ export function resolveUpstreamTarget(pathname: string, cfg: GatewayConfig): { s
 
   if (pathname.startsWith('/api/orchestration/')) {
     return { service: 'orchestration-svc', baseUrl: cfg.orchestrationUrl };
+  }
+
+  if (
+    pathname.startsWith('/api/memory/graph') ||
+    pathname === '/api/skills' ||
+    pathname.startsWith('/api/skills/') ||
+    pathname === '/api/mcp-servers' ||
+    pathname.startsWith('/api/mcp-servers/') ||
+    pathname === '/api/tool-grants' ||
+    pathname.startsWith('/api/tool-grants/')
+  ) {
+    return { service: 'knowledge-memory-svc', baseUrl: cfg.knowledgeMemoryUrl };
+  }
+
+  if (pathname.startsWith('/api/gateway-policy/')) {
+    return { service: 'model-gateway-svc', baseUrl: cfg.modelGatewayUrl };
+  }
+
+  if (pathname.startsWith('/api/integrations/') || pathname.startsWith('/api/companion/')) {
+    return { service: 'integration-bridge-svc', baseUrl: cfg.integrationBridgeUrl };
   }
 
   if (
@@ -164,6 +189,9 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
     orgDirectoryUrl: (configInput?.orgDirectoryUrl || process.env.ORG_DIRECTORY_URL || coreApiUrl).replace(/\/$/, ''),
     collabChannelUrl: (configInput?.collabChannelUrl || process.env.COLLAB_CHANNEL_URL || coreApiUrl).replace(/\/$/, ''),
     orchestrationUrl: (configInput?.orchestrationUrl || process.env.ORCHESTRATION_URL || coreApiUrl).replace(/\/$/, ''),
+    knowledgeMemoryUrl: (configInput?.knowledgeMemoryUrl || process.env.KNOWLEDGE_MEMORY_URL || coreApiUrl).replace(/\/$/, ''),
+    modelGatewayUrl: (configInput?.modelGatewayUrl || process.env.MODEL_GATEWAY_URL || coreApiUrl).replace(/\/$/, ''),
+    integrationBridgeUrl: (configInput?.integrationBridgeUrl || process.env.INTEGRATION_BRIDGE_URL || coreApiUrl).replace(/\/$/, ''),
     coreApiUrl,
     redisUrl: configInput?.redisUrl ?? process.env.REDIS_URL,
     tenantRateLimitPerMin: configInput?.tenantRateLimitPerMin ?? Number(process.env.GATEWAY_TENANT_RPM || 1200),
@@ -214,6 +242,15 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
   }
   if (cfg.orchestrationUrl !== cfg.coreApiUrl) {
     checks.push({ name: 'orchestration-svc', check: () => checkUpstream(cfg.orchestrationUrl) });
+  }
+  if (cfg.knowledgeMemoryUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'knowledge-memory-svc', check: () => checkUpstream(cfg.knowledgeMemoryUrl) });
+  }
+  if (cfg.modelGatewayUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'model-gateway-svc', check: () => checkUpstream(cfg.modelGatewayUrl) });
+  }
+  if (cfg.integrationBridgeUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'integration-bridge-svc', check: () => checkUpstream(cfg.integrationBridgeUrl) });
   }
 
   registerServiceProbes(app, {
