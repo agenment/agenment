@@ -19,6 +19,8 @@ data:
   ARTIFACT_VAULT_URL: "http://artifact-vault:3104"
   RUNTIME_EXEC_URL: "http://runtime-exec:3105"
   ORG_DIRECTORY_URL: "http://org-directory:3106"
+  COLLAB_CHANNEL_URL: "http://collab-channel:3107"
+  ORCHESTRATION_URL: "http://orchestration:3108"
   S3_ENDPOINT: "http://s3:9000"
   S3_BUCKET: "agenment-artifacts"
   S3_REGION: "us-east-1"

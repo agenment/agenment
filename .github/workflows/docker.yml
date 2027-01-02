@@ -122,6 +122,32 @@ jobs:
           cache-from: type=gha,scope=agenment-org-directory
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-org-directory' || '' }}
 
+      - name: Build multi-arch Collab-Channel image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=collab-channel
+            SERVICE_PORT=3107
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-collab-channel
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-collab-channel' || '' }}
+
+      - name: Build multi-arch Orchestration image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=orchestration
+            SERVICE_PORT=3108
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-orchestration
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-orchestration' || '' }}
+
       - name: Build multi-arch Web image
         uses: docker/build-push-action@v6
         with:
@@ -220,6 +246,32 @@ jobs:
           tags: agenment-org-directory:ci
           cache-from: type=gha,scope=agenment-org-directory
 
+      - name: Load amd64 Collab-Channel image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=collab-channel
+            SERVICE_PORT=3107
+          platforms: linux/amd64
+          load: true
+          tags: agenment-collab-channel:ci
+          cache-from: type=gha,scope=agenment-collab-channel
+
+      - name: Load amd64 Orchestration image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=orchestration
+            SERVICE_PORT=3108
+          platforms: linux/amd64
+          load: true
+          tags: agenment-orchestration:ci
+          cache-from: type=gha,scope=agenment-orchestration
+
       - name: Load amd64 Web image
         uses: docker/build-push-action@v6
         with:
@@ -300,6 +352,16 @@ jobs:
             -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-org-directory:ci
 
+          docker run -d --name agenment-ci-collab --network agenment-ci-net --network-alias collab-channel \
+            -e PORT=3107 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-collab-channel:ci
+
+          docker run -d --name agenment-ci-orch --network agenment-ci-net --network-alias orchestration \
+            -e PORT=3108 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-orchestration:ci
+
           docker run -d --name agenment-ci-gateway --network agenment-ci-net --network-alias gateway \
             -p 127.0.0.1:3100:3100 \
             -e PORT=3100 -e HOST=0.0.0.0 -e REDIS_URL=redis://redis:6379 \
@@ -309,6 +371,8 @@ jobs:
             -e ARTIFACT_VAULT_URL=http://artifact-vault:3104 \
             -e RUNTIME_EXEC_URL=http://runtime-exec:3105 \
             -e ORG_DIRECTORY_URL=http://org-directory:3106 \
+            -e COLLAB_CHANNEL_URL=http://collab-channel:3107 \
+            -e ORCHESTRATION_URL=http://orchestration:3108 \
             -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-gateway:ci
 
@@ -323,6 +387,8 @@ jobs:
           curl -sf http://127.0.0.1:3100/readyz | grep -q '"artifact-vault-svc":true'
           curl -sf http://127.0.0.1:3100/readyz | grep -q '"runtime-exec-svc":true'
           curl -sf http://127.0.0.1:3100/readyz | grep -q '"org-directory-svc":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"collab-channel-svc":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"orchestration-svc":true'
           curl -sf http://127.0.0.1:5179/ | grep -q '<div id="root">'
 
           TOKEN=$(curl -sf -X POST -H "content-type: application/json" \
@@ -353,13 +419,21 @@ jobs:
           curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
             http://127.0.0.1:5179/api/org/summary | grep -q '"employeeTotal"'
 
-          echo "Verified full 12-container microservices stack (PostgreSQL + Redis + NATS + MinIO S3 + 7 services + Web)"
+          # Verify Collab-Channel & Orchestration microservices via gateway
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/channels | grep -q '"general"'
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/orchestration/signals | grep -q '"signals"'
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/runtime/queue | grep -q '"queues"'
+
+          echo "Verified full 14-container microservices stack (PostgreSQL + Redis + NATS + RustFS S3 + 9 services + Web)"
           docker exec agenment-ci-api sh -c 'test ! -d /app/apps/api/backups && test -z "$(find /app -name "*.node" -print -quit)"'
 
       - name: Print container logs on failure
         if: failure()
         run: |
-          for c in agenment-ci-api agenment-ci-identity agenment-ci-realtime agenment-ci-artifact agenment-ci-runtime agenment-ci-org agenment-ci-gateway agenment-ci-web; do
+          for c in agenment-ci-api agenment-ci-identity agenment-ci-realtime agenment-ci-artifact agenment-ci-runtime agenment-ci-org agenment-ci-collab agenment-ci-orch agenment-ci-gateway agenment-ci-web; do
             echo "=== $c ==="
             docker logs "$c" || true
           done
@@ -367,7 +441,7 @@ jobs:
       - name: Clean up smoke test containers
         if: always()
         run: |
-          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-org agenment-ci-runtime agenment-ci-artifact agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-s3 agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
+          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-orch agenment-ci-collab agenment-ci-org agenment-ci-runtime agenment-ci-artifact agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-s3 agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
           docker network rm agenment-ci-net >/dev/null 2>&1 || true
 
   publish:
@@ -429,6 +503,20 @@ jobs:
               SERVICE_PORT=3106
             title: Agenment Org Directory & Distributed Cron Service
             description: Virtual teams, schedule conflict detection, and distributed Cron scheduler for Agenment
+          - image: agenment-collab-channel
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=collab-channel
+              SERVICE_PORT=3107
+            title: Agenment Collab Channel & Independent Discussion Service
+            description: Channels, work-order comments, semantic signals, and evidence-backed multi-agent discussion service for Agenment
+          - image: agenment-orchestration
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=orchestration
+              SERVICE_PORT=3108
+            title: Agenment Autonomous Orchestration Service
+            description: Signal ingestion, capability matching, distributed optimistic claim lock, P2P collab, and goal watchdog service for Agenment
           - image: agenment-web
             dockerfile: docker/Dockerfile.web
             build_args: ""

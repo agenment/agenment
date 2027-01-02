@@ -821,18 +821,8 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     if (!isDesignatedReviewer && !isBossOverride && !isUnassignedReviewerRole) {
       return reply.code(403).send({
         error: 'unauthorized_reviewer',
-        message: '仅该工单指定的异岗检查员或总监有权验收，其他岗位不得越权签收'
+        message: '仅该工单指定的独立检查员（含同组互审工程师或质量保障部审查员）或总监有权验收'
       });
-    }
-
-    if (wo.assignee_id) {
-      const assigneeRes = await pool.query(`SELECT title FROM employees WHERE id = $1`, [wo.assignee_id]);
-      if (assigneeRes.rowCount && assigneeRes.rows[0].title === actor.title && !isBossOverride) {
-        return reply.code(403).send({
-          error: 'same_position_review_forbidden',
-          message: '检查员与施工者岗位头衔相同，违反异岗验收原则'
-        });
-      }
     }
 
     if (body.decision === 'rejected' && !body.rejectionReason.trim()) {

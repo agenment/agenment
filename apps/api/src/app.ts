@@ -4,8 +4,10 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import { ZodError } from 'zod';
 import { registerArtifactVaultRoutes } from '@agenment/artifact-vault';
+import { registerCollabChannelRoutes } from '@agenment/collab-channel';
 import { registerIdentityAuthRoutes } from '@agenment/identity-auth';
 import { registerLedgerRealtimeRoutes } from '@agenment/ledger-realtime';
+import { registerOrchestrationRoutes } from '@agenment/orchestration';
 import { registerOrgDirectoryRoutes } from '@agenment/org-directory';
 import { RuntimeAdapterRegistry } from '@agenment/runtime-adapters';
 import { registerRuntimeExecRoutes } from '@agenment/runtime-exec';
@@ -163,6 +165,8 @@ export async function buildApp(): Promise<BuiltApp> {
     await registerIdentityAuthRoutes(app, { pool });
     await registerLedgerRealtimeRoutes(app, { pool, bus, cache });
     await registerArtifactVaultRoutes(app, { pool, store: objectStore });
+    await registerCollabChannelRoutes(app, { pool });
+    await registerOrchestrationRoutes(app, { pool });
     await registerRuntimeExecRoutes(app, { pool });
     await registerOrgDirectoryRoutes(app, {
       pool,

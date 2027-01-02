@@ -13,8 +13,10 @@
   },
   "dependencies": {
     "@agenment/artifact-vault": "workspace:*",
+    "@agenment/collab-channel": "workspace:*",
     "@agenment/identity-auth": "workspace:*",
     "@agenment/ledger-realtime": "workspace:*",
+    "@agenment/orchestration": "workspace:*",
     "@agenment/org-directory": "workspace:*",
     "@agenment/runtime-adapters": "workspace:*",
     "@agenment/runtime-exec": "workspace:*",

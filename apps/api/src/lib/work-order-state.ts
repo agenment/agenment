@@ -23,8 +23,10 @@ export function workOrderStatusToItemStatus(status: WorkOrderStatus): WorkItemSt
     case 'waiting_approval':
     case 'escalated':
     case 'rejected':
+    case 'on_hold':
       return 'blocked';
     case 'delivered':
+    case 'cancelled':
       return 'done';
   }
 }

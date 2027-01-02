@@ -361,6 +361,126 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  name: collab-channel
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: collab-channel
+  template:
+    metadata:
+      labels:
+        app: collab-channel
+    spec:
+      containers:
+        - name: collab-channel
+          image: ghcr.io/agenment/agenment-collab-channel:latest
+          ports:
+            - containerPort: 3107
+          env:
+            - name: PORT
+              value: "3107"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3107
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3107
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: collab-channel
+  namespace: agenment
+spec:
+  selector:
+    app: collab-channel
+  ports:
+    - port: 3107
+      targetPort: 3107
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestration
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orchestration
+  template:
+    metadata:
+      labels:
+        app: orchestration
+    spec:
+      containers:
+        - name: orchestration
+          image: ghcr.io/agenment/agenment-orchestration:latest
+          ports:
+            - containerPort: 3108
+          env:
+            - name: PORT
+              value: "3108"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3108
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3108
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestration
+  namespace: agenment
+spec:
+  selector:
+    app: orchestration
+  ports:
+    - port: 3108
+      targetPort: 3108
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
   name: gateway
   namespace: agenment
 spec:
