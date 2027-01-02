@@ -102,6 +102,7 @@ export const OrgAndScheduleView: React.FC<{
   const [employees, setEmployees] = useState<EmployeeRow[]>([]);
   const [templates, setTemplates] = useState<TemplateRow[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
+  const [recentCronRuns, setRecentCronRuns] = useState<Array<{ id: string; schedule_title: string; trigger_mode: string; status: string; runner_instance: string; detail: string; started_at: string }>>([]);
   const [conflicts, setConflicts] = useState<ScheduleConflict[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -163,12 +164,13 @@ export const OrgAndScheduleView: React.FC<{
       apiFetch<{ departments: typeof departments }>('/api/departments', ctx),
       apiFetch<{ employees: EmployeeRow[] }>('/api/employees', ctx),
       apiFetch<{ templates: TemplateRow[] }>('/api/templates', ctx),
-      apiFetch<{ schedules: ScheduleRow[]; conflicts: ScheduleConflict[] }>('/api/schedules', ctx)
+      apiFetch<{ schedules: ScheduleRow[]; conflicts: ScheduleConflict[]; recentRuns?: typeof recentCronRuns }>('/api/schedules', ctx)
     ]);
     setDepartments(d.departments);
     setEmployees(e.employees);
     setTemplates(t.templates);
     setSchedules(s.schedules);
+    setRecentCronRuns(s.recentRuns || []);
     setConflicts(s.conflicts);
     setHireDept((prev) =>
       d.departments.some((dep) => dep.id === prev) ? prev : (d.departments[0]?.id || '')
@@ -548,6 +550,27 @@ export const OrgAndScheduleView: React.FC<{
                   <AlertTriangle className="w-3.5 h-3.5" /> {conflicts.length} 处冲突
                 </span>
               )}
+              {canManage && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await apiFetch<{ triggeredCount: number; skippedDuplicateCount: number }>('/api/schedules/tick', ctx, { method: 'POST', body: {} });
+                      onToast(`分布式 Cron 扫描完成：触发 ${res.triggeredCount} 项，防重跳过 ${res.skippedDuplicateCount} 项`);
+                      await load();
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : '调度扫描失败', true);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-stone-300 bg-white text-zinc-800 text-[11px] hover:bg-stone-50 disabled:opacity-40 cursor-pointer"
+                >
+                  立即扫描 Cron
+                </button>
+              )}
               <button
                 type="button"
                 disabled={!canManage || employees.length === 0}
@@ -607,6 +630,26 @@ export const OrgAndScheduleView: React.FC<{
                         <div className="flex items-center gap-1 pl-1 border-l border-stone-200">
                           <button
                             type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const res = await apiFetch<{ run?: { detail?: string } }>(`/api/schedules/${s.id}/trigger`, ctx, { method: 'POST', body: {} });
+                                onToast(res.run?.detail || '已手动触发定时排班');
+                                await load();
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : '触发失败', true);
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            title="立即触发执行一次"
+                            className="px-2 py-1 rounded-lg border border-stone-200 text-[10px] text-zinc-700 hover:bg-stone-100 cursor-pointer"
+                          >
+                            触发
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openEditSchedule(s)}
                             title="调整排班时段"
                             className="p-1.5 rounded-lg text-stone-500 hover:text-zinc-900 hover:bg-stone-100 cursor-pointer"
@@ -628,6 +671,25 @@ export const OrgAndScheduleView: React.FC<{
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {recentCronRuns.length > 0 && (
+            <div className="pt-2 border-t border-stone-200 space-y-1.5">
+              <div className="text-[11px] font-semibold text-stone-600">分布式 Cron 调度执行记录（最近 {recentCronRuns.length} 条）</div>
+              <div className="space-y-1 max-h-40 overflow-y-auto">
+                {recentCronRuns.slice(0, 8).map((r) => (
+                  <div key={r.id} className="px-2.5 py-1.5 rounded-lg bg-stone-50 border border-stone-200 text-[11px] flex items-center justify-between gap-2">
+                    <div className="min-w-0 truncate">
+                      <span className="font-medium text-zinc-900">{r.schedule_title}</span>
+                      <span className="text-stone-500"> · {r.detail}</span>
+                    </div>
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${r.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-700'}`}>
+                      {r.trigger_mode === 'manual' ? '手动' : 'Cron'} · {r.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>

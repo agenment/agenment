@@ -138,3 +138,66 @@ spec:
     - name: monitor
       port: 8222
       targetPort: 8222
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: s3
+  namespace: agenment
+spec:
+  serviceName: s3
+  replicas: 1
+  selector:
+    matchLabels:
+      app: s3
+  template:
+    metadata:
+      labels:
+        app: s3
+    spec:
+      containers:
+        - name: s3
+          image: rustfs/rustfs:latest
+          args: ["/data"]
+          ports:
+            - containerPort: 9000
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agenment-secrets
+                  key: S3_ACCESS_KEY
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agenment-secrets
+                  key: S3_SECRET_KEY
+          readinessProbe:
+            tcpSocket:
+              port: 9000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: s3-data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: s3-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 50Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3
+  namespace: agenment
+spec:
+  selector:
+    app: s3
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: 9000

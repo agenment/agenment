@@ -922,6 +922,12 @@ export async function registerIdentityAuthRoutes(
         );
         revokedSecrets = secUpd.rowCount ?? 0;
 
+        await client.query(
+          `UPDATE secret_leases SET revoked_at = NOW()
+           WHERE company_id = $1 AND employee_id = $2 AND revoked_at IS NULL`,
+          [caller.companyId, mem.employee_id]
+        ).catch(() => undefined);
+
         const lockUpd = await client.query(
           `UPDATE resource_locks SET status = 'released', released_at = NOW()
            WHERE company_id = $1 AND holder_employee_id = $2 AND status = 'active'

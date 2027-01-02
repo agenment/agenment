@@ -2,6 +2,10 @@
 .*/
 !.github/
 
+# Local AI agent notes (never committed to git)
+AGENTS.md
+CLAUDE.md
+
 # Dependencies and build outputs
 node_modules/
 dist/

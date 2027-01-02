@@ -81,6 +81,7 @@ export const WorkflowCanvasView: React.FC<{
   const [selectedId, setSelectedId] = useState<string>('');
   const [selectedNode, setSelectedNode] = useState<WorkflowNode | null>(null);
   const [versions, setVersions] = useState<Array<{ id: string; version_no: number; change_note: string; dry_run_passed: boolean; created_at: string }>>([]);
+  const [runs, setRuns] = useState<Array<{ id: string; mode: string; status: string; waiting_node_ids_json?: string[]; branch_outputs_json?: Record<string, { label?: string; summary?: string }>; started_at: string }>>([]);
   const [dryTrace, setDryTrace] = useState<Array<{ nodeId: string; label: string; status: string; detail: string; attempt: number }>>([]);
   const [busy, setBusy] = useState(false);
 
@@ -115,10 +116,14 @@ export const WorkflowCanvasView: React.FC<{
   useEffect(() => {
     if (!selectedId) {
       setVersions([]);
+      setRuns([]);
       return;
     }
-    apiFetch<{ versions: typeof versions }>(`/api/workflows/${selectedId}/versions`, ctx)
-      .then((r) => setVersions(r.versions))
+    apiFetch<{ versions: typeof versions; runs?: typeof runs }>(`/api/workflows/${selectedId}/versions`, ctx)
+      .then((r) => {
+        setVersions(r.versions);
+        setRuns(r.runs || []);
+      })
       .catch(() => undefined);
   }, [selectedId, ctx.companyId]);
 
@@ -620,6 +625,44 @@ export const WorkflowCanvasView: React.FC<{
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <div className="bg-white rounded-2xl border border-[#e6e3dc] p-4 space-y-2.5">
               <div className="text-xs font-semibold text-zinc-900">试运行与执行轨迹</div>
+              {runs.filter((r) => r.status === 'waiting_async_output').map((ar) => (
+                <div key={ar.id} className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] space-y-1.5">
+                  <div className="font-semibold text-amber-900">
+                    异步并行分支等待产物（运行 {ar.id.slice(0, 8)}）
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(ar.waiting_node_ids_json || []).map((nid) => (
+                      <button
+                        key={nid}
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const res = await apiFetch<{ status: string; steps: typeof dryTrace }>(
+                              `/api/workflows/runs/${ar.id}/nodes/${nid}/complete`,
+                              ctx,
+                              { method: 'POST', body: { summary: `节点 ${nid} 异步交付产物已提交并汇总` } }
+                            );
+                            setDryTrace(res.steps || []);
+                            onToast(`节点 ${nid} 产物已回传，工作流状态：${formatWorkflowRunStatus(res.status)}`);
+                            const refreshed = await apiFetch<{ versions: typeof versions; runs?: typeof runs }>(`/api/workflows/${selectedId}/versions`, ctx);
+                            setVersions(refreshed.versions);
+                            setRuns(refreshed.runs || []);
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : '提交产物失败', true);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="px-2 py-1 rounded-lg bg-zinc-900 text-white text-[10px] hover:bg-zinc-800 cursor-pointer"
+                      >
+                        提交节点 {nid} 产物并续跑
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
               {dryTrace.length === 0 ? (
                 <p className="text-xs text-stone-500">点击上方「假数据试运行」或「立即触发运行」查看每一步节点回放。</p>
               ) : (

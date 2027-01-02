@@ -13,6 +13,9 @@ COPY packages/runtime-adapters/package.json ./packages/runtime-adapters/
 COPY packages/workstation-providers/package.json ./packages/workstation-providers/
 COPY services/identity-auth/package.json ./services/identity-auth/
 COPY services/ledger-realtime/package.json ./services/ledger-realtime/
+COPY services/artifact-vault/package.json ./services/artifact-vault/
+COPY services/runtime-exec/package.json ./services/runtime-exec/
+COPY services/org-directory/package.json ./services/org-directory/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -31,6 +34,9 @@ COPY packages/runtime-adapters/package.json ./packages/runtime-adapters/
 COPY packages/workstation-providers/package.json ./packages/workstation-providers/
 COPY services/identity-auth/package.json ./services/identity-auth/
 COPY services/ledger-realtime/package.json ./services/ledger-realtime/
+COPY services/artifact-vault/package.json ./services/artifact-vault/
+COPY services/runtime-exec/package.json ./services/runtime-exec/
+COPY services/org-directory/package.json ./services/org-directory/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -46,9 +52,13 @@ RUN pnpm --filter @agenment/shared run build \
  && pnpm --filter @agenment/workstation-providers run build \
  && pnpm --filter @agenment/identity-auth run build \
  && pnpm --filter @agenment/ledger-realtime run build \
+ && pnpm --filter @agenment/artifact-vault run build \
+ && pnpm --filter @agenment/runtime-exec run build \
+ && pnpm --filter @agenment/org-directory run build \
  && pnpm --filter @agenment/api run build
 
 FROM node:22-alpine AS runtime
+RUN apk add --no-cache git
 WORKDIR /app
 ENV NODE_ENV=production
 ENV TELEMETRY_ENABLED=false
@@ -63,6 +73,9 @@ COPY --from=builder /app/packages/runtime-adapters/dist ./packages/runtime-adapt
 COPY --from=builder /app/packages/workstation-providers/dist ./packages/workstation-providers/dist
 COPY --from=builder /app/services/identity-auth/dist ./services/identity-auth/dist
 COPY --from=builder /app/services/ledger-realtime/dist ./services/ledger-realtime/dist
+COPY --from=builder /app/services/artifact-vault/dist ./services/artifact-vault/dist
+COPY --from=builder /app/services/runtime-exec/dist ./services/runtime-exec/dist
+COPY --from=builder /app/services/org-directory/dist ./services/org-directory/dist
 COPY --from=builder /app/apps/api/dist ./apps/api/dist
 EXPOSE 3100 3103
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

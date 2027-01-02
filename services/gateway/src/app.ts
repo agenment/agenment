@@ -15,6 +15,9 @@ const COOKIE_NAME = 'agenment_session';
 export interface GatewayConfig {
   identityAuthUrl: string;
   ledgerRealtimeUrl: string;
+  artifactVaultUrl: string;
+  runtimeExecUrl: string;
+  orgDirectoryUrl: string;
   coreApiUrl: string;
   redisUrl?: string;
   tenantRateLimitPerMin?: number;
@@ -81,6 +84,39 @@ export function resolveUpstreamTarget(pathname: string, cfg: GatewayConfig): { s
     return { service: 'ledger-realtime-svc', baseUrl: cfg.ledgerRealtimeUrl };
   }
 
+  if (
+    pathname === '/api/artifacts' ||
+    pathname.startsWith('/api/artifacts/') ||
+    pathname === '/api/virtual-files' ||
+    pathname.startsWith('/api/virtual-files/') ||
+    pathname === '/api/git-links' ||
+    pathname.startsWith('/api/git-links/')
+  ) {
+    return { service: 'artifact-vault-svc', baseUrl: cfg.artifactVaultUrl };
+  }
+
+  if (
+    pathname === '/api/runtime/repos' ||
+    pathname.startsWith('/api/runtime/repos/') ||
+    pathname === '/api/runtime/worktrees' ||
+    pathname.startsWith('/api/runtime/worktrees/') ||
+    pathname === '/api/runtime/gates' ||
+    pathname.startsWith('/api/runtime/gates/') ||
+    /^\/api\/runtime\/work-orders\/[^/]+\/run-gates/.test(pathname)
+  ) {
+    return { service: 'runtime-exec-svc', baseUrl: cfg.runtimeExecUrl };
+  }
+
+  if (
+    pathname === '/api/schedules' ||
+    pathname.startsWith('/api/schedules/') ||
+    pathname === '/api/virtual-teams' ||
+    pathname.startsWith('/api/virtual-teams/') ||
+    pathname === '/api/org/summary'
+  ) {
+    return { service: 'org-directory-svc', baseUrl: cfg.orgDirectoryUrl };
+  }
+
   return { service: 'core-api-svc', baseUrl: cfg.coreApiUrl };
 }
 
@@ -99,19 +135,22 @@ function isPublicAuthPath(pathname: string): boolean {
 }
 
 export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Promise<BuiltGatewayApp> {
+  const coreApiUrl = (configInput?.coreApiUrl || process.env.CORE_API_URL || 'http://127.0.0.1:3103').replace(/\/$/, '');
   const cfg: GatewayConfig = {
     identityAuthUrl: (configInput?.identityAuthUrl || process.env.IDENTITY_AUTH_URL || 'http://127.0.0.1:3101').replace(/\/$/, ''),
     ledgerRealtimeUrl: (configInput?.ledgerRealtimeUrl || process.env.LEDGER_REALTIME_URL || 'http://127.0.0.1:3102').replace(/\/$/, ''),
-    coreApiUrl: (configInput?.coreApiUrl || process.env.CORE_API_URL || 'http://127.0.0.1:3103').replace(/\/$/, ''),
+    artifactVaultUrl: (configInput?.artifactVaultUrl || process.env.ARTIFACT_VAULT_URL || coreApiUrl).replace(/\/$/, ''),
+    runtimeExecUrl: (configInput?.runtimeExecUrl || process.env.RUNTIME_EXEC_URL || coreApiUrl).replace(/\/$/, ''),
+    orgDirectoryUrl: (configInput?.orgDirectoryUrl || process.env.ORG_DIRECTORY_URL || coreApiUrl).replace(/\/$/, ''),
+    coreApiUrl,
     redisUrl: configInput?.redisUrl ?? process.env.REDIS_URL,
     tenantRateLimitPerMin: configInput?.tenantRateLimitPerMin ?? Number(process.env.GATEWAY_TENANT_RPM || 1200),
     userRateLimitPerMin: configInput?.userRateLimitPerMin ?? Number(process.env.GATEWAY_USER_RPM || 360)
   };
 
   const rateLimiter = await createRateLimiter(cfg.redisUrl);
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, bodyLimit: 24 * 1024 * 1024 });
 
-  // Pass raw JSON/text/binary payloads transparently to upstream microservices
   app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
   app.addContentTypeParser('text/plain', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
@@ -134,6 +173,21 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
     }
   };
 
+  const checks: Array<{ name: string; check: () => Promise<boolean> }> = [
+    { name: 'identity-auth-svc', check: () => checkUpstream(cfg.identityAuthUrl) },
+    { name: 'ledger-realtime-svc', check: () => checkUpstream(cfg.ledgerRealtimeUrl) },
+    { name: 'core-api-svc', check: () => checkUpstream(cfg.coreApiUrl) }
+  ];
+  if (cfg.artifactVaultUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'artifact-vault-svc', check: () => checkUpstream(cfg.artifactVaultUrl) });
+  }
+  if (cfg.runtimeExecUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'runtime-exec-svc', check: () => checkUpstream(cfg.runtimeExecUrl) });
+  }
+  if (cfg.orgDirectoryUrl !== cfg.coreApiUrl) {
+    checks.push({ name: 'org-directory-svc', check: () => checkUpstream(cfg.orgDirectoryUrl) });
+  }
+
   registerServiceProbes(app, {
     serviceName: 'agenment-gateway',
     extraHealth: () => ({
@@ -142,14 +196,13 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
       upstreams: {
         identityAuth: cfg.identityAuthUrl,
         ledgerRealtime: cfg.ledgerRealtimeUrl,
+        artifactVault: cfg.artifactVaultUrl,
+        runtimeExec: cfg.runtimeExecUrl,
+        orgDirectory: cfg.orgDirectoryUrl,
         coreApi: cfg.coreApiUrl
       }
     }),
-    checks: [
-      { name: 'identity-auth-svc', check: () => checkUpstream(cfg.identityAuthUrl) },
-      { name: 'ledger-realtime-svc', check: () => checkUpstream(cfg.ledgerRealtimeUrl) },
-      { name: 'core-api-svc', check: () => checkUpstream(cfg.coreApiUrl) }
-    ]
+    checks
   });
 
   async function verifySessionWithIdentitySvc(
@@ -174,7 +227,6 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
     return { ok: true, principal: data.principal, allowedCompanyIds: data.allowedCompanyIds || [] };
   }
 
-  // Authenticated WebSocket proxy to ledger-realtime-svc
   app.get('/ws/events', { websocket: true }, async (clientSocket, req) => {
     const parsedUrl = new URL(req.url, 'http://localhost');
     const requestedCompanyId =
@@ -230,7 +282,6 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
     });
   });
 
-  // Unified HTTP Edge Router + Auth Verification + Signed Principal Injection + Rate Limiter
   app.all('/api/*', async (req, reply) => {
     const parsedUrl = new URL(req.url, 'http://localhost');
     const pathname = parsedUrl.pathname;
@@ -276,7 +327,6 @@ export async function buildGatewayApp(configInput?: Partial<GatewayConfig>): Pro
       };
     }
 
-    // Per-tenant & per-user token-bucket rate limiting (skip health/auth login)
     const tenantKey = `tenant:${requestedCompanyId || principal?.companyId || 'global'}`;
     const userKey = `user:${principal?.userId || req.ip || 'anon'}`;
     const [tenantRl, userRl] = await Promise.all([

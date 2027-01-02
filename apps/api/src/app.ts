@@ -3,15 +3,20 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import { ZodError } from 'zod';
+import { registerArtifactVaultRoutes } from '@agenment/artifact-vault';
 import { registerIdentityAuthRoutes } from '@agenment/identity-auth';
 import { registerLedgerRealtimeRoutes } from '@agenment/ledger-realtime';
+import { registerOrgDirectoryRoutes } from '@agenment/org-directory';
 import { RuntimeAdapterRegistry } from '@agenment/runtime-adapters';
+import { registerRuntimeExecRoutes } from '@agenment/runtime-exec';
 import {
+  createObjectStore,
   createPlatformEventBus,
   createProjectionCache,
   registerServiceProbes,
   startOutboxRelay
 } from '@agenment/service-kit';
+import type { WorkflowGraph } from '@agenment/shared';
 import { WorkstationProviderRegistry } from '@agenment/workstation-providers';
 import { pool } from './db/pool.js';
 import { getAuthMode, resolveContext } from './lib/auth.js';
@@ -22,7 +27,7 @@ import { registerMemoryRoutes } from './modules/memory.js';
 import { registerModelGatewayRoutes } from './modules/model-gateway.js';
 import { registerWorkOrderRoutes } from './modules/work-orders.js';
 import { registerWorkItemRoutes } from './modules/work-items.js';
-import { registerWorkflowRoutes } from './modules/workflows.js';
+import { executeWorkflowGraph, registerWorkflowRoutes } from './modules/workflows.js';
 import { registerApprovalRoutes } from './modules/approvals.js';
 import { registerEscalationRoutes } from './modules/escalations.js';
 import { registerDeliverableRoutes } from './modules/deliverables.js';
@@ -51,7 +56,7 @@ function readTokenFile(filePath?: string): string | undefined {
 }
 
 export async function buildApp(): Promise<BuiltApp> {
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, bodyLimit: 24 * 1024 * 1024 });
   const corsOrigins = process.env.CORS_ORIGINS?.split(',').map((s) => s.trim()).filter(Boolean);
   await app.register(cors, {
     origin: corsOrigins && corsOrigins.length > 0
@@ -105,12 +110,12 @@ export async function buildApp(): Promise<BuiltApp> {
     ? await createPlatformEventBus({ serviceName: 'agenment-api-embedded' })
     : null;
   const cache = embeddedMode ? await createProjectionCache() : null;
+  const objectStore = embeddedMode ? await createObjectStore() : null;
   const outboxRelay =
     embeddedMode && bus && process.env.NODE_ENV !== 'test'
       ? startOutboxRelay({ pool, bus, intervalMs: 400 })
       : null;
 
-  // Bridge in-process ledger events to embedded bus & invalidate projection cache immediately
   const localBridge = (ev: LedgerEventRecord) => {
     if (cache) cache.del(`agenment:proj:snapshot:${ev.company_id}`).catch(() => undefined);
     if (bus) {
@@ -133,7 +138,8 @@ export async function buildApp(): Promise<BuiltApp> {
       authMode: getAuthMode(),
       embeddedGatewayRoutes: embeddedMode,
       eventBusDriver: bus?.driver ?? 'external',
-      cacheDriver: cache?.driver ?? 'external'
+      cacheDriver: cache?.driver ?? 'external',
+      objectStoreDriver: objectStore?.driver ?? 'external'
     }),
     checks: [
       {
@@ -153,9 +159,36 @@ export async function buildApp(): Promise<BuiltApp> {
     };
   });
 
-  if (embeddedMode && bus && cache) {
+  if (embeddedMode && bus && cache && objectStore) {
     await registerIdentityAuthRoutes(app, { pool });
     await registerLedgerRealtimeRoutes(app, { pool, bus, cache });
+    await registerArtifactVaultRoutes(app, { pool, store: objectStore });
+    await registerRuntimeExecRoutes(app, { pool });
+    await registerOrgDirectoryRoutes(app, {
+      pool,
+      onTriggerWorkflow: async ({ companyId, workflowId, scheduleId, scheduleTitle, scheduledFor }) => {
+        const wfRes = await pool.query(
+          `SELECT w.id, v.id AS pub_ver_id, v.graph_json
+           FROM workflows w
+           JOIN workflow_versions v ON v.id = w.published_version_id
+           WHERE w.id = $1 AND w.company_id = $2 AND w.status = 'published' LIMIT 1`,
+          [workflowId, companyId]
+        );
+        if (!wfRes.rowCount) return null;
+        const exec = await executeWorkflowGraph({
+          companyId,
+          workflowId,
+          versionId: wfRes.rows[0].pub_ver_id,
+          graph: wfRes.rows[0].graph_json as WorkflowGraph,
+          mode: 'production',
+          triggerSource: 'schedule',
+          triggerPayload: { scheduleId, scheduleTitle, scheduledFor },
+          actorId: null,
+          runtimeRegistry
+        });
+        return { runId: exec.runId, status: exec.status };
+      }
+    });
   }
 
   await registerCompanyRoutes(app);

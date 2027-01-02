@@ -5,3 +5,6 @@ export * from './projection-cache.js';
 export * from './rate-limit.js';
 export * from './outbox.js';
 export * from './probes.js';
+export * from './s3-storage.js';
+export * from './cron.js';
+export * from './service-auth.js';

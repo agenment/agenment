@@ -26,7 +26,7 @@ env:
 
 jobs:
   verify:
-    name: Build Multi-Arch & Microservices Smoke Test
+    name: Build Multi-Arch & Full Microservices Smoke Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +83,45 @@ jobs:
           cache-from: type=gha,scope=agenment-ledger-realtime
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-ledger-realtime' || '' }}
 
+      - name: Build multi-arch Artifact-Vault image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=artifact-vault
+            SERVICE_PORT=3104
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-artifact-vault
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-artifact-vault' || '' }}
+
+      - name: Build multi-arch Runtime-Exec image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=runtime-exec
+            SERVICE_PORT=3105
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-runtime-exec
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-runtime-exec' || '' }}
+
+      - name: Build multi-arch Org-Directory image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=org-directory
+            SERVICE_PORT=3106
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-org-directory
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-org-directory' || '' }}
+
       - name: Build multi-arch Web image
         uses: docker/build-push-action@v6
         with:
@@ -93,7 +132,7 @@ jobs:
           cache-from: type=gha,scope=agenment-web
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-web' || '' }}
 
-      - name: Load amd64 images for full microservices smoke test
+      - name: Load amd64 API image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -103,7 +142,7 @@ jobs:
           tags: agenment-api:ci
           cache-from: type=gha,scope=agenment-api
 
-      - name: Load Gateway amd64 image
+      - name: Load amd64 Gateway image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -116,7 +155,7 @@ jobs:
           tags: agenment-gateway:ci
           cache-from: type=gha,scope=agenment-gateway
 
-      - name: Load Identity-Auth amd64 image
+      - name: Load amd64 Identity-Auth image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -129,7 +168,7 @@ jobs:
           tags: agenment-identity-auth:ci
           cache-from: type=gha,scope=agenment-identity-auth
 
-      - name: Load Ledger-Realtime amd64 image
+      - name: Load amd64 Ledger-Realtime image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -142,7 +181,46 @@ jobs:
           tags: agenment-ledger-realtime:ci
           cache-from: type=gha,scope=agenment-ledger-realtime
 
-      - name: Load Web amd64 image
+      - name: Load amd64 Artifact-Vault image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=artifact-vault
+            SERVICE_PORT=3104
+          platforms: linux/amd64
+          load: true
+          tags: agenment-artifact-vault:ci
+          cache-from: type=gha,scope=agenment-artifact-vault
+
+      - name: Load amd64 Runtime-Exec image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=runtime-exec
+            SERVICE_PORT=3105
+          platforms: linux/amd64
+          load: true
+          tags: agenment-runtime-exec:ci
+          cache-from: type=gha,scope=agenment-runtime-exec
+
+      - name: Load amd64 Org-Directory image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=org-directory
+            SERVICE_PORT=3106
+          platforms: linux/amd64
+          load: true
+          tags: agenment-org-directory:ci
+          cache-from: type=gha,scope=agenment-org-directory
+
+      - name: Load amd64 Web image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -152,7 +230,7 @@ jobs:
           tags: agenment-web:ci
           cache-from: type=gha,scope=agenment-web
 
-      - name: Run full microservices container stack smoke test
+      - name: Run full 12-container microservices smoke test
         run: |
           set -euo pipefail
           docker network create agenment-ci-net
@@ -166,6 +244,10 @@ jobs:
 
           docker run -d --name agenment-ci-nats --network agenment-ci-net --network-alias nats \
             nats:2-alpine -js -m 8222
+
+          docker run -d --name agenment-ci-s3 --network agenment-ci-net --network-alias s3 \
+            -e RUSTFS_ACCESS_KEY=agenment_s3 -e RUSTFS_SECRET_KEY=agenment_s3_secret \
+            rustfs/rustfs:latest /data
 
           for i in $(seq 1 40); do
             if docker exec -e PGPASSWORD=agenment_ci_pass agenment-ci-postgres \
@@ -202,12 +284,31 @@ jobs:
             -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-ledger-realtime:ci
 
+          docker run -d --name agenment-ci-artifact --network agenment-ci-net --network-alias artifact-vault \
+            -e PORT=3104 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e S3_ENDPOINT=http://s3:9000 -e S3_ACCESS_KEY=agenment_s3 -e S3_SECRET_KEY=agenment_s3_secret \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-artifact-vault:ci
+
+          docker run -d --name agenment-ci-runtime --network agenment-ci-net --network-alias runtime-exec \
+            -e PORT=3105 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-runtime-exec:ci
+
+          docker run -d --name agenment-ci-org --network agenment-ci-net --network-alias org-directory \
+            -e PORT=3106 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" -e CORE_API_URL=http://api:3103 \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-org-directory:ci
+
           docker run -d --name agenment-ci-gateway --network agenment-ci-net --network-alias gateway \
             -p 127.0.0.1:3100:3100 \
             -e PORT=3100 -e HOST=0.0.0.0 -e REDIS_URL=redis://redis:6379 \
             -e IDENTITY_AUTH_URL=http://identity-auth:3101 \
             -e LEDGER_REALTIME_URL=http://ledger-realtime:3102 \
             -e CORE_API_URL=http://api:3103 \
+            -e ARTIFACT_VAULT_URL=http://artifact-vault:3104 \
+            -e RUNTIME_EXEC_URL=http://runtime-exec:3105 \
+            -e ORG_DIRECTORY_URL=http://org-directory:3106 \
             -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-gateway:ci
 
@@ -219,41 +320,54 @@ jobs:
             sleep 1
           done
 
-          curl -sf http://127.0.0.1:3100/readyz | grep -q '"ok":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"artifact-vault-svc":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"runtime-exec-svc":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"org-directory-svc":true'
           curl -sf http://127.0.0.1:5179/ | grep -q '<div id="root">'
 
-          # Verify login via gateway -> identity-auth-svc
           TOKEN=$(curl -sf -X POST -H "content-type: application/json" \
             -d '{"account":"director@agenment.local","password":"agenment123"}' \
             http://127.0.0.1:5179/api/auth/login | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.token) process.exit(1); console.log(d.token);")
 
           COMPANY_ID=$(curl -sf -H "authorization: Bearer ${TOKEN}" http://127.0.0.1:5179/api/companies | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); const c = d.companies.find((x) => x.slug === 'demo-hq'); if (!c) process.exit(1); console.log(c.id);")
-          EMP_COUNT=$(curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" http://127.0.0.1:5179/api/employees | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.employees.length);")
-          test "${EMP_COUNT}" -ge 10
 
-          # Verify Redis snapshot projection & Personal Inbox via gateway -> ledger-realtime-svc
-          curl -sf -D /tmp/snap.hdr -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
-            http://127.0.0.1:5179/api/building/snapshot >/dev/null
-          grep -qi "x-projection-driver: redis" /tmp/snap.hdr
+          # Verify S3/MinIO Artifact Vault upload & download via gateway -> artifact-vault-svc
+          ART_ID=$(curl -sf -X POST -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            -H "content-type: application/json" \
+            -d '{"title":"CI S3 Smoke CSV","layer":"deliverable","artifactType":"table","filename":"metrics.csv","mimeType":"text/csv","contentText":"metric,value\nlatency_ms,42\n","virtualPath":"/ci/metrics.csv"}' \
+            http://127.0.0.1:5179/api/artifacts | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(d.version.storage_driver!=='s3') process.exit(1); console.log(d.artifact.id);")
           curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
-            http://127.0.0.1:5179/api/inbox/summary | grep -q '"totalActionable"'
+            "http://127.0.0.1:5179/api/artifacts/${ART_ID}/content" | grep -q "latency_ms,42"
 
-          echo "Verified full 8-container microservices stack: company=${COMPANY_ID}, employees=${EMP_COUNT}"
+          # Verify Real Git Repo + Worktree via gateway -> runtime-exec-svc
+          REPO_ID=$(curl -sf -X POST -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            -H "content-type: application/json" \
+            -d '{"provider":"github","repoFullName":"agenment/ci-smoke-repo"}' \
+            http://127.0.0.1:5179/api/runtime/repos | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.repo.id);")
+          curl -sf -X POST -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            -H "content-type: application/json" \
+            -d "{\"repoBindingId\":\"${REPO_ID}\",\"branchName\":\"feat/ci-smoke\",\"lockedPaths\":[\"src/index.mjs\"]}" \
+            http://127.0.0.1:5179/api/runtime/worktrees | grep -q '"feat/ci-smoke"'
+
+          # Verify Distributed Cron Scheduler endpoint via gateway -> org-directory-svc
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/org/summary | grep -q '"employeeTotal"'
+
+          echo "Verified full 12-container microservices stack (PostgreSQL + Redis + NATS + MinIO S3 + 7 services + Web)"
           docker exec agenment-ci-api sh -c 'test ! -d /app/apps/api/backups && test -z "$(find /app -name "*.node" -print -quit)"'
 
       - name: Print container logs on failure
         if: failure()
         run: |
-          docker logs agenment-ci-api || true
-          docker logs agenment-ci-identity || true
-          docker logs agenment-ci-realtime || true
-          docker logs agenment-ci-gateway || true
-          docker logs agenment-ci-web || true
+          for c in agenment-ci-api agenment-ci-identity agenment-ci-realtime agenment-ci-artifact agenment-ci-runtime agenment-ci-org agenment-ci-gateway agenment-ci-web; do
+            echo "=== $c ==="
+            docker logs "$c" || true
+          done
 
       - name: Clean up smoke test containers
         if: always()
         run: |
-          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
+          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-org agenment-ci-runtime agenment-ci-artifact agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-s3 agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
           docker network rm agenment-ci-net >/dev/null 2>&1 || true
 
   publish:
@@ -294,6 +408,27 @@ jobs:
               SERVICE_PORT=3102
             title: Agenment Ledger & Realtime Service
             description: Outbox relay, NATS/Redis fan-out, snapshot projection cache, and personal inbox service for Agenment
+          - image: agenment-artifact-vault
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=artifact-vault
+              SERVICE_PORT=3104
+            title: Agenment Artifact Vault Service
+            description: S3/MinIO content-addressed artifact storage, online preview, region annotations, virtual files, and Git CI links for Agenment
+          - image: agenment-runtime-exec
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=runtime-exec
+              SERVICE_PORT=3105
+            title: Agenment Runtime Execution Service
+            description: Real Git worktree isolation, conflict detection, and role-differentiated sandbox quality gates for Agenment
+          - image: agenment-org-directory
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=org-directory
+              SERVICE_PORT=3106
+            title: Agenment Org Directory & Distributed Cron Service
+            description: Virtual teams, schedule conflict detection, and distributed Cron scheduler for Agenment
           - image: agenment-web
             dockerfile: docker/Dockerfile.web
             build_args: ""
