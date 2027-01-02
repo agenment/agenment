@@ -1,13 +1,21 @@
 import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
 import { z } from 'zod';
-import { formatApprovalStatus } from '@agenment/shared';
+import { formatApprovalStatus, formatRoleLabel } from '@agenment/shared';
 import { pool, withTx } from '../db/pool.js';
 import { requireRoles, resolveContext, type RequestActor } from '../lib/auth.js';
 import { auditedFetch } from '../lib/egress.js';
-import { appendLedgerEvent } from '../lib/events.js';
+import { appendLedgerEvent, createInboxNotification } from '../lib/events.js';
 import { assertUuidParam, assertWorkOrderInCompany } from '../lib/tenant.js';
 import { reconcileWorkOrderBlockers, transitionWorkOrder } from '../lib/work-order-state.js';
 import { resumeWorkflowRunAfterApproval } from './workflows.js';
+
+interface ApprovalChainStepDef {
+  stepOrder: number;
+  label: string;
+  approverType: 'project_lead' | 'dept_manager' | 'security_auditor' | 'boss' | 'employee';
+  employeeId?: string;
+}
 
 export async function pushFeishuCard(
   companyId: string,
@@ -40,6 +48,110 @@ export async function pushFeishuCard(
     [companyId, title, body, JSON.stringify(payload), delivered]
   );
   return delivered;
+}
+
+async function resolveStepApproverId(
+  client: pg.PoolClient,
+  opts: {
+    companyId: string;
+    approverType: ApprovalChainStepDef['approverType'];
+    employeeId?: string;
+    requesterId: string | null;
+    projectId: string | null;
+  }
+): Promise<string | null> {
+  if (opts.approverType === 'employee' && opts.employeeId) {
+    const r = await client.query(
+      `SELECT id FROM employees WHERE id = $1 AND company_id = $2 AND active = TRUE LIMIT 1`,
+      [opts.employeeId, opts.companyId]
+    );
+    if (r.rowCount) return r.rows[0].id;
+  }
+
+  if (opts.approverType === 'project_lead' && opts.projectId) {
+    const r = await client.query(
+      `SELECT lead_employee_id FROM projects WHERE id = $1 AND company_id = $2 AND lead_employee_id IS NOT NULL LIMIT 1`,
+      [opts.projectId, opts.companyId]
+    );
+    if (r.rowCount) return r.rows[0].lead_employee_id;
+  }
+
+  if (opts.approverType === 'dept_manager' && opts.requesterId) {
+    const r = await client.query(
+      `SELECT COALESCE(
+         e.manager_id,
+         (SELECT m.id FROM employees m WHERE m.company_id = e.company_id AND m.department_id = e.department_id AND m.role_type = 'manager' AND m.active = TRUE AND m.id <> e.id LIMIT 1)
+       ) AS mgr_id
+       FROM employees e WHERE e.id = $1 AND e.company_id = $2`,
+      [opts.requesterId, opts.companyId]
+    );
+    if (r.rows[0]?.mgr_id) return r.rows[0].mgr_id;
+  }
+
+  if (opts.approverType === 'security_auditor') {
+    const r = await client.query(
+      `SELECT id FROM employees
+       WHERE company_id = $1 AND active = TRUE AND role_type = 'reviewer'
+       ORDER BY CASE WHEN title LIKE '%安全%' OR title LIKE '%审计%' THEN 0 ELSE 1 END, created_at ASC
+       LIMIT 1`,
+      [opts.companyId]
+    );
+    if (r.rowCount) return r.rows[0].id;
+  }
+
+  const boss = await client.query(
+    `SELECT id FROM employees WHERE company_id = $1 AND role_type = 'boss' AND active = TRUE ORDER BY created_at ASC LIMIT 1`,
+    [opts.companyId]
+  );
+  return boss.rows[0]?.id ?? null;
+}
+
+async function notifyApproverAndDelegates(
+  client: pg.PoolClient,
+  opts: {
+    companyId: string;
+    approverId: string | null;
+    approvalId: string;
+    title: string;
+    summary: string;
+  }
+): Promise<void> {
+  if (!opts.approverId) return;
+  await createInboxNotification(
+    {
+      companyId: opts.companyId,
+      recipientEmployeeId: opts.approverId,
+      category: 'approval',
+      entityType: 'approval_request',
+      entityId: opts.approvalId,
+      title: opts.title,
+      summary: opts.summary,
+      priority: 'high'
+    },
+    client
+  );
+
+  const delegs = await client.query(
+    `SELECT delegate_employee_id FROM approval_delegations
+     WHERE company_id = $1 AND delegator_employee_id = $2 AND active = TRUE AND starts_at <= NOW() AND ends_at >= NOW()`,
+    [opts.companyId, opts.approverId]
+  );
+  for (const d of delegs.rows) {
+    await createInboxNotification(
+      {
+        companyId: opts.companyId,
+        recipientEmployeeId: String(d.delegate_employee_id),
+        category: 'delegated',
+        entityType: 'approval_request',
+        entityId: opts.approvalId,
+        title: `代理审批：${opts.title}`,
+        summary: opts.summary,
+        priority: 'high',
+        metadata: { delegatedFrom: opts.approverId }
+      },
+      client
+    );
+  }
 }
 
 /**
@@ -75,6 +187,10 @@ export async function expireStaleApprovals(companyId?: string): Promise<Array<{ 
         [row.id, row.company_id]
       );
       if (!upd.rowCount) return null;
+      await client.query(
+        `UPDATE approval_request_steps SET status = 'skipped' WHERE approval_request_id = $1 AND status IN ('pending', 'waiting')`,
+        [row.id]
+      );
       const ar = upd.rows[0];
       if (ar.work_order_id) {
         const woCheck = await client.query(
@@ -121,8 +237,9 @@ export async function expireStaleApprovals(companyId?: string): Promise<Array<{ 
 }
 
 /**
- * Shared atomic decision handler used by BOTH Web `/api/approvals/:id/decide` AND Feishu `/api/feishu/card-action`.
- * Enforces `status === 'pending'`, multi-approval gating, synchronized `work_items`, and downstream workflow resumption.
+ * Shared atomic multi-level approval decision handler used by Web `/api/approvals/:id/decide`,
+ * Personal Inbox inline actions, and Feishu `/api/feishu/card-action`.
+ * Supports multi-step chains, active out-of-office delegations, and boss fast-track override.
  */
 export async function decideApprovalRequest(opts: {
   actor: RequestActor;
@@ -132,6 +249,9 @@ export async function decideApprovalRequest(opts: {
   eventPrefix?: 'approval' | 'feishu.approval';
 }): Promise<{
   approval: Record<string, unknown>;
+  stepAdvanced?: boolean;
+  steps?: Array<Record<string, unknown>>;
+  delegatedFromId?: string | null;
   workOrderState?: { status: string; remainingApprovals: number; remainingEscalations: number } | null;
   workflowResumed?: { status: string; stepsCount: number } | null;
 }> {
@@ -153,11 +273,140 @@ export async function decideApprovalRequest(opts: {
       );
     }
 
+    const stepsRes = await client.query(
+      `SELECT * FROM approval_request_steps WHERE approval_request_id = $1 ORDER BY step_order ASC FOR UPDATE`,
+      [approvalId]
+    );
+    const steps = stepsRes.rows;
+    const currentStep = steps.find((s) => s.status === 'pending') || null;
+    const isBoss = opts.actor.roleType === 'boss' || opts.actor.orgRole === 'owner' || opts.actor.orgRole === 'admin';
+
+    // Verify caller authorization for the current step (assigned approver, active delegate, or boss override)
+    let delegatedFromId: string | null = null;
+    if (currentStep) {
+      const assignedId = currentStep.assigned_approver_id as string | null;
+      const isDirectApprover = Boolean(assignedId && opts.actor.employeeId && assignedId === opts.actor.employeeId);
+      if (!isDirectApprover && !isBoss) {
+        if (assignedId && opts.actor.employeeId) {
+          const delCheck = await client.query(
+            `SELECT delegator_employee_id FROM approval_delegations
+             WHERE company_id = $1 AND delegator_employee_id = $2 AND delegate_employee_id = $3
+               AND active = TRUE AND starts_at <= NOW() AND ends_at >= NOW()
+             LIMIT 1`,
+            [opts.actor.companyId, assignedId, opts.actor.employeeId]
+          );
+          if (delCheck.rowCount) {
+            delegatedFromId = String(delCheck.rows[0].delegator_employee_id);
+          }
+        }
+        if (!delegatedFromId) {
+          throw Object.assign(
+            new Error(`当前岗位角色「${formatRoleLabel(opts.actor.roleType)}」不是本节点指定审批人或代理人，无权审批`),
+            { statusCode: 403, code: 'forbidden_role' }
+          );
+        }
+      }
+    } else if (!isBoss) {
+      // Legacy approval request without multi-step rows: check assigned_approver_id / delegation / boss
+      const assignedId = ar.assigned_approver_id as string | null;
+      if (assignedId && opts.actor.employeeId) {
+        const delCheck = await client.query(
+          `SELECT delegator_employee_id FROM approval_delegations
+           WHERE company_id = $1 AND delegator_employee_id = $2 AND delegate_employee_id = $3
+             AND active = TRUE AND starts_at <= NOW() AND ends_at >= NOW()
+           LIMIT 1`,
+          [opts.actor.companyId, assignedId, opts.actor.employeeId]
+        );
+        if (delCheck.rowCount) delegatedFromId = String(delCheck.rows[0].delegator_employee_id);
+      }
+      if (!delegatedFromId && (!assignedId || assignedId !== opts.actor.employeeId)) {
+        throw Object.assign(
+          new Error(`当前岗位角色「${formatRoleLabel(opts.actor.roleType)}」无权执行审批操作，仅允许指定审批人或总经理`),
+          { statusCode: 403, code: 'forbidden_role' }
+        );
+      }
+    }
+
+    // Multi-step progression when approved
+    if (opts.decision === 'approved' && currentStep) {
+      await client.query(
+        `UPDATE approval_request_steps
+         SET status = 'approved', decided_by_id = $2, delegated_from_id = $3, decision_note = $4, decided_at = NOW()
+         WHERE id = $1`,
+        [currentStep.id, opts.actor.employeeId || null, delegatedFromId, opts.note]
+      );
+
+      const remainingWaiting = steps.filter((s) => s.step_order > currentStep.step_order && s.status === 'waiting');
+      const onlyBossRemaining = remainingWaiting.length > 0 && remainingWaiting.every((s) => s.approver_type === 'boss');
+
+      if (remainingWaiting.length > 0 && !(isBoss && onlyBossRemaining)) {
+        const nextStep = remainingWaiting[0];
+        await client.query(`UPDATE approval_request_steps SET status = 'pending' WHERE id = $1`, [nextStep.id]);
+        const updatedReq = await client.query(
+          `UPDATE approval_requests
+           SET current_step_order = $2, assigned_approver_id = $3
+           WHERE id = $1 RETURNING *`,
+          [approvalId, nextStep.step_order, nextStep.assigned_approver_id]
+        );
+        await notifyApproverAndDelegates(client, {
+          companyId: opts.actor.companyId,
+          approverId: nextStep.assigned_approver_id,
+          approvalId,
+          title: `多级审批待办（第 ${nextStep.step_order}/${steps.length} 级）：${nextStep.label}`,
+          summary: String(ar.summary || '')
+        });
+        await appendLedgerEvent({
+          companyId: opts.actor.companyId,
+          eventType: 'approval.step_approved',
+          actorId: opts.actor.employeeId || null,
+          entityType: 'approval_request',
+          entityId: approvalId,
+          payload: {
+            completedStep: currentStep.step_order,
+            nextStep: nextStep.step_order,
+            nextApproverId: nextStep.assigned_approver_id,
+            delegatedFromId,
+            note: opts.note
+          }
+        }, client);
+        const refreshedSteps = (await client.query(`SELECT * FROM approval_request_steps WHERE approval_request_id = $1 ORDER BY step_order ASC`, [approvalId])).rows;
+        return {
+          approval: updatedReq.rows[0],
+          stepAdvanced: true,
+          steps: refreshedSteps,
+          delegatedFromId,
+          workOrderState: ar.work_order_id ? { status: 'waiting_approval', remainingApprovals: 1, remainingEscalations: 0 } : null,
+          workflowRunId: null
+        };
+      }
+
+      // Boss fast-track approves remaining boss-only steps in one click
+      if (remainingWaiting.length > 0 && isBoss && onlyBossRemaining) {
+        await client.query(
+          `UPDATE approval_request_steps
+           SET status = 'approved', decided_by_id = $2, decision_note = $3, decided_at = NOW()
+           WHERE approval_request_id = $1 AND status = 'waiting'`,
+          [approvalId, opts.actor.employeeId || null, opts.note || '总经理终审通过']
+        );
+      }
+    } else if (opts.decision === 'rejected' && currentStep) {
+      await client.query(
+        `UPDATE approval_request_steps
+         SET status = 'rejected', decided_by_id = $2, delegated_from_id = $3, decision_note = $4, decided_at = NOW()
+         WHERE id = $1`,
+        [currentStep.id, opts.actor.employeeId || null, delegatedFromId, opts.note]
+      );
+      await client.query(
+        `UPDATE approval_request_steps SET status = 'skipped' WHERE approval_request_id = $1 AND status = 'waiting'`,
+        [approvalId]
+      );
+    }
+
     const updated = await client.query(
       `UPDATE approval_requests
-       SET status = $2, decided_by = $3, decision_note = $4, decided_at = NOW()
+       SET status = $2, decided_by = $3, delegated_from_id = COALESCE($6, delegated_from_id), decision_note = $4, decided_at = NOW()
        WHERE id = $1 AND company_id = $5 RETURNING *`,
-      [approvalId, opts.decision, opts.actor.employeeId || null, opts.note, opts.actor.companyId]
+      [approvalId, opts.decision, opts.actor.employeeId || null, opts.note, opts.actor.companyId, delegatedFromId]
     );
 
     let workOrderState: { status: string; remainingApprovals: number; remainingEscalations: number } | null = null;
@@ -195,17 +444,25 @@ export async function decideApprovalRequest(opts: {
         actionType: ar.action_type,
         decision: opts.decision,
         note: opts.note,
+        delegatedFromId,
         workOrderId: ar.work_order_id,
         workflowRunId: ar.workflow_run_id
       }
     }, client);
 
-    return { approval: updated.rows[0], workOrderState, workflowRunId: ar.workflow_run_id as string | null };
+    const refreshedSteps = (await client.query(`SELECT * FROM approval_request_steps WHERE approval_request_id = $1 ORDER BY step_order ASC`, [approvalId])).rows;
+    return {
+      approval: updated.rows[0],
+      stepAdvanced: false,
+      steps: refreshedSteps,
+      delegatedFromId,
+      workOrderState,
+      workflowRunId: ar.workflow_run_id as string | null
+    };
   });
 
-  // Resume or cancel linked workflow run cleanly (updates boss_approval node_run AND executes downstream nodes!)
   let workflowResumed: { status: string; stepsCount: number } | null = null;
-  if (txResult.workflowRunId) {
+  if (!txResult.stepAdvanced && txResult.workflowRunId) {
     workflowResumed = await resumeWorkflowRunAfterApproval({
       companyId: opts.actor.companyId,
       workflowRunId: txResult.workflowRunId,
@@ -218,6 +475,9 @@ export async function decideApprovalRequest(opts: {
 
   return {
     approval: txResult.approval,
+    stepAdvanced: txResult.stepAdvanced,
+    steps: txResult.steps,
+    delegatedFromId: txResult.delegatedFromId,
     workOrderState: txResult.workOrderState,
     workflowResumed
   };
@@ -257,7 +517,6 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
 
   app.get('/api/approvals', async (req) => {
     const actor = await resolveContext(req);
-    // Lazily expire any overdue approvals for this company before returning the list
     await expireStaleApprovals(actor.companyId).catch(() => undefined);
 
     const { status } = (req.query as { status?: string }) || {};
@@ -273,11 +532,30 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
               p.auto_reject_after_min,
               req_e.name AS requester_name, req_e.title AS requester_title,
               dec_e.name AS decider_name,
-              w.code AS work_order_code
+              ass_e.name AS assigned_approver_name, ass_e.title AS assigned_approver_title,
+              w.code AS work_order_code,
+              COALESCE((
+                SELECT json_agg(
+                  json_build_object(
+                    'stepOrder', st.step_order,
+                    'label', st.label,
+                    'approverType', st.approver_type,
+                    'assignedApproverId', st.assigned_approver_id,
+                    'assignedApproverName', se.name,
+                    'status', st.status,
+                    'decidedAt', st.decided_at,
+                    'delegatedFromId', st.delegated_from_id
+                  ) ORDER BY st.step_order ASC
+                )
+                FROM approval_request_steps st
+                LEFT JOIN employees se ON se.id = st.assigned_approver_id
+                WHERE st.approval_request_id = ar.id
+              ), '[]'::json) AS steps
        FROM approval_requests ar
        LEFT JOIN approval_policies p ON p.id = ar.policy_id
        LEFT JOIN employees req_e ON req_e.id = ar.requester_id
        LEFT JOIN employees dec_e ON dec_e.id = ar.decided_by
+       LEFT JOIN employees ass_e ON ass_e.id = ar.assigned_approver_id
        LEFT JOIN work_orders w ON w.id = ar.work_order_id
        WHERE ar.company_id = $1 ${filter}
        ORDER BY CASE ar.status WHEN 'pending' THEN 0 ELSE 1 END, ar.created_at DESC`,
@@ -292,16 +570,19 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
     return { expiredCount: expired.length, expired };
   });
 
-  // Action interceptor: enforces boss approval line before any external action executes
+  // Action interceptor: resolves multi-level approval chain by actionType, amount, project & department
   app.post('/api/approvals/request', async (req, reply) => {
     const actor = await resolveContext(req);
     const body = z.object({
       actionType: z.string().min(2),
       workOrderId: z.string().uuid().nullable().optional(),
+      projectId: z.string().uuid().nullable().optional(),
+      amountUsd: z.number().min(0).optional().default(0),
       summary: z.string().min(2),
       payload: z.record(z.unknown()).optional().default({})
     }).parse(req.body);
 
+    let resolvedProjectId = body.projectId ?? null;
     if (body.workOrderId) {
       const wo = await assertWorkOrderInCompany(actor.companyId, body.workOrderId);
       if (wo.status === 'delivered') {
@@ -310,6 +591,7 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
           message: '已交付工单为终态，禁止重新挂起待批准'
         });
       }
+      if (!resolvedProjectId && wo.project_id) resolvedProjectId = wo.project_id;
     }
 
     const policyRes = await pool.query(
@@ -321,7 +603,7 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
       return { gated: false, status: 'auto_allowed', message: '该动作未设批准红线，可直接执行' };
     }
 
-    const approval = await withTx(async (client) => {
+    const { approval, steps } = await withTx(async (client) => {
       if (body.workOrderId) {
         await transitionWorkOrder(client, {
           companyId: actor.companyId,
@@ -330,21 +612,113 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
           allowSameState: true
         });
       }
-      const created = await client.query(
-        `INSERT INTO approval_requests (company_id, policy_id, action_type, work_order_id, requester_id, summary, payload_json, status, pushed_channels)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'pending','["feishu_card","mobile_push"]'::jsonb)
-         RETURNING *`,
-        [actor.companyId, policy.id, body.actionType, body.workOrderId ?? null, actor.employeeId || null, body.summary, JSON.stringify(body.payload)]
+
+      // Match highest-priority approval chain for this company, actionType, amount, project & department
+      const chainRes = await client.query(
+        `SELECT * FROM approval_chains
+         WHERE company_id = $1
+           AND action_type = $2
+           AND enabled = TRUE
+           AND min_amount_usd <= $3
+           AND (project_id IS NULL OR project_id = $4::uuid)
+           AND (department_id IS NULL OR department_id = $5::uuid)
+         ORDER BY
+           CASE WHEN project_id IS NOT NULL THEN 0 ELSE 1 END,
+           CASE WHEN department_id IS NOT NULL THEN 0 ELSE 1 END,
+           min_amount_usd DESC,
+           priority ASC
+         LIMIT 1`,
+        [actor.companyId, body.actionType, body.amountUsd, resolvedProjectId, actor.departmentId]
       );
+
+      let stepDefs: ApprovalChainStepDef[] = [];
+      if (chainRes.rowCount && Array.isArray(chainRes.rows[0].steps_json) && chainRes.rows[0].steps_json.length > 0) {
+        stepDefs = chainRes.rows[0].steps_json as ApprovalChainStepDef[];
+      } else {
+        stepDefs = [{ stepOrder: 1, label: '总经理终审批准', approverType: 'boss' }];
+      }
+
+      const resolvedSteps: Array<ApprovalChainStepDef & { assignedApproverId: string | null }> = [];
+      for (let i = 0; i < stepDefs.length; i++) {
+        const s = stepDefs[i];
+        const approverId = await resolveStepApproverId(client, {
+          companyId: actor.companyId,
+          approverType: s.approverType,
+          employeeId: s.employeeId,
+          requesterId: actor.employeeId || null,
+          projectId: resolvedProjectId
+        });
+        resolvedSteps.push({ ...s, stepOrder: i + 1, assignedApproverId: approverId });
+      }
+
+      const firstApproverId = resolvedSteps[0]?.assignedApproverId ?? null;
+      const created = await client.query(
+        `INSERT INTO approval_requests (
+           company_id, policy_id, action_type, work_order_id, project_id, amount_usd,
+           requester_id, summary, payload_json, status, pushed_channels,
+           current_step_order, total_steps, assigned_approver_id
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,'pending','["feishu_card","mobile_push"]'::jsonb,1,$10,$11)
+         RETURNING *`,
+        [
+          actor.companyId,
+          policy.id,
+          body.actionType,
+          body.workOrderId ?? null,
+          resolvedProjectId,
+          body.amountUsd,
+          actor.employeeId || null,
+          body.summary,
+          JSON.stringify(body.payload),
+          resolvedSteps.length,
+          firstApproverId
+        ]
+      );
+      const approvalRow = created.rows[0];
+
+      const insertedSteps: Array<Record<string, unknown>> = [];
+      for (const rs of resolvedSteps) {
+        const stRes = await client.query(
+          `INSERT INTO approval_request_steps (
+             approval_request_id, company_id, step_order, label, approver_type, assigned_approver_id, status
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+           RETURNING *`,
+          [
+            approvalRow.id,
+            actor.companyId,
+            rs.stepOrder,
+            rs.label,
+            rs.approverType,
+            rs.assignedApproverId,
+            rs.stepOrder === 1 ? 'pending' : 'waiting'
+          ]
+        );
+        insertedSteps.push(stRes.rows[0]);
+      }
+
+      await notifyApproverAndDelegates(client, {
+        companyId: actor.companyId,
+        approverId: firstApproverId,
+        approvalId: approvalRow.id,
+        title: `待批准：${policy.display_name}`,
+        summary: `${body.summary}（申请人：${actor.name}）`
+      });
+
       await appendLedgerEvent({
         companyId: actor.companyId,
         eventType: 'approval.requested',
         actorId: actor.employeeId || null,
         entityType: 'approval_request',
-        entityId: created.rows[0].id,
-        payload: { actionType: body.actionType, summary: body.summary, workOrderId: body.workOrderId }
+        entityId: approvalRow.id,
+        payload: {
+          actionType: body.actionType,
+          summary: body.summary,
+          workOrderId: body.workOrderId,
+          totalSteps: resolvedSteps.length,
+          firstApproverId
+        }
       }, client);
-      return created.rows[0];
+
+      return { approval: approvalRow, steps: insertedSteps };
     });
 
     await pushFeishuCard(
@@ -354,26 +728,24 @@ export async function registerApprovalRoutes(app: FastifyInstance): Promise<void
       { approvalId: approval.id, actionType: body.actionType }
     );
 
-    return reply.code(202).send({ gated: true, approval });
+    return reply.code(202).send({ gated: true, approval, steps });
   });
 
-  // One-click approve / reject by Boss
-  app.post('/api/approvals/:id/decide', async (req, reply) => {
+  // Multi-level / delegated approve or reject
+  app.post('/api/approvals/:id/decide', async (req) => {
     const actor = await resolveContext(req);
-    if (!requireRoles(actor, ['boss'], reply)) return;
     const { id } = req.params as { id: string };
     const body = z.object({
       decision: z.enum(['approved', 'rejected']),
       note: z.string().optional().default('')
     }).parse(req.body);
 
-    const outcome = await decideApprovalRequest({
+    return decideApprovalRequest({
       actor,
       approvalId: id,
       decision: body.decision,
       note: body.note,
       eventPrefix: 'approval'
     });
-    return outcome;
   });
 }

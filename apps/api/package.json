@@ -12,7 +12,10 @@
     "bench:adapters": "tsx src/scripts/bench-adapters.ts"
   },
   "dependencies": {
+    "@agenment/identity-auth": "workspace:*",
+    "@agenment/ledger-realtime": "workspace:*",
     "@agenment/runtime-adapters": "workspace:*",
+    "@agenment/service-kit": "workspace:*",
     "@agenment/shared": "workspace:*",
     "@agenment/workstation-providers": "workspace:*",
     "@fastify/cors": "^11.0.1",
@@ -23,7 +26,10 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@agenment/gateway": "workspace:*",
     "@types/node": "^22.13.10",
-    "@types/pg": "^8.11.11"
+    "@types/pg": "^8.11.11",
+    "@types/ws": "^8.5.14",
+    "ws": "^8.18.0"
   }
 }

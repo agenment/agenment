@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool, withTx } from '../db/pool.js';
-import { requireRoles, resolveContext } from '../lib/auth.js';
+import { resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
 import { assertEmployeeInCompany, generateWorkOrderCode } from '../lib/tenant.js';
 import { syncWorkItemForOrder } from '../lib/work-order-state.js';
@@ -147,7 +147,6 @@ export async function registerFeishuAndVoiceRoutes(app: FastifyInstance): Promis
     }
 
     const actor = await resolveContext(req);
-    if (!requireRoles(actor, ['boss'], reply)) return;
 
     const body = z.object({
       approvalId: z.string().uuid(),

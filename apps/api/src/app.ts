@@ -3,10 +3,18 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import { ZodError } from 'zod';
+import { registerIdentityAuthRoutes } from '@agenment/identity-auth';
+import { registerLedgerRealtimeRoutes } from '@agenment/ledger-realtime';
 import { RuntimeAdapterRegistry } from '@agenment/runtime-adapters';
+import {
+  createPlatformEventBus,
+  createProjectionCache,
+  registerServiceProbes,
+  startOutboxRelay
+} from '@agenment/service-kit';
 import { WorkstationProviderRegistry } from '@agenment/workstation-providers';
 import { pool } from './db/pool.js';
-import { getAuthMode, isValidUuid, resolveContext } from './lib/auth.js';
+import { getAuthMode, resolveContext } from './lib/auth.js';
 import { realtimeBus, type LedgerEventRecord } from './lib/events.js';
 import { registerCompanyRoutes } from './modules/companies.js';
 import { registerOrgRoutes } from './modules/org.js';
@@ -21,7 +29,6 @@ import { registerDeliverableRoutes } from './modules/deliverables.js';
 import { registerCostRoutes } from './modules/costs.js';
 import { registerLockRoutes } from './modules/locks.js';
 import { registerSecretRoutes } from './modules/secrets.js';
-import { registerLedgerAndBuildingRoutes } from './modules/ledger.js';
 import { registerFeishuAndVoiceRoutes } from './modules/feishu.js';
 import { registerOpsRoutes } from './modules/ops.js';
 import { registerMeetingRoutes } from './modules/meetings.js';
@@ -49,7 +56,8 @@ export async function buildApp(): Promise<BuiltApp> {
   await app.register(cors, {
     origin: corsOrigins && corsOrigins.length > 0
       ? corsOrigins
-      : ['http://127.0.0.1:5179', 'http://localhost:5179', 'http://127.0.0.1:3100', 'http://localhost:3100']
+      : ['http://127.0.0.1:5179', 'http://localhost:5179', 'http://127.0.0.1:3100', 'http://localhost:3100'],
+    credentials: true
   });
   await app.register(websocket);
 
@@ -92,73 +100,63 @@ export async function buildApp(): Promise<BuiltApp> {
     return reply.code(statusCode).send({ error: errorCode, message });
   });
 
-  app.get('/healthz', async () => ({
-    ok: true,
-    service: 'agenment-api',
-    authMode: getAuthMode(),
-    telemetryEnabled: process.env.TELEMETRY_ENABLED === 'true',
-    timestamp: new Date().toISOString()
-  }));
+  const embeddedMode = process.env.DISABLE_EMBEDDED_GATEWAY_ROUTES !== 'true';
+  const bus = embeddedMode
+    ? await createPlatformEventBus({ serviceName: 'agenment-api-embedded' })
+    : null;
+  const cache = embeddedMode ? await createProjectionCache() : null;
+  const outboxRelay =
+    embeddedMode && bus && process.env.NODE_ENV !== 'test'
+      ? startOutboxRelay({ pool, bus, intervalMs: 400 })
+      : null;
+
+  // Bridge in-process ledger events to embedded bus & invalidate projection cache immediately
+  const localBridge = (ev: LedgerEventRecord) => {
+    if (cache) cache.del(`agenment:proj:snapshot:${ev.company_id}`).catch(() => undefined);
+    if (bus) {
+      bus
+        .publish({
+          topic: `agenment.${ev.company_id}.${ev.entity_type}`,
+          companyId: ev.company_id,
+          eventType: ev.event_type,
+          payload: { seq: ev.seq, id: ev.id, ...(ev.payload_json || {}) },
+          publishedAt: ev.created_at
+        })
+        .catch(() => undefined);
+    }
+  };
+  realtimeBus.on('ledger.event', localBridge);
+
+  registerServiceProbes(app, {
+    serviceName: 'agenment-api',
+    extraHealth: () => ({
+      authMode: getAuthMode(),
+      embeddedGatewayRoutes: embeddedMode,
+      eventBusDriver: bus?.driver ?? 'external',
+      cacheDriver: cache?.driver ?? 'external'
+    }),
+    checks: [
+      {
+        name: 'postgres',
+        check: async () => (await pool.query('SELECT 1')).rowCount === 1
+      }
+    ]
+  });
 
   app.get('/api/auth/context', async (req) => {
     const authMode = getAuthMode();
     const actor = await resolveContext(req);
     return {
       authMode,
-      allowPerspectiveSwitch: authMode === 'demo',
+      allowPerspectiveSwitch: authMode === 'demo' && !actor.authenticated,
       actor
     };
   });
 
-  // Realtime WebSocket feed scoped strictly to the subscribed companyId (never broadcasts cross-tenant events!)
-  app.get('/ws/events', { websocket: true }, async (socket, req) => {
-    const queryCompanyId = ((req.query as Record<string, string | undefined>)?.companyId || '').trim();
-    const headerCompanyId = ((req.headers['x-company-id'] as string | undefined) || '').trim();
-    const requested = queryCompanyId || headerCompanyId;
-
-    let subscribedCompanyId: string | null = null;
-    if (requested) {
-      if (!isValidUuid(requested)) {
-        socket.send(JSON.stringify({ type: 'error', error: 'invalid_company_id', message: '公司标识无效' }));
-        socket.close(1008, 'invalid_company_id');
-        return;
-      }
-      const cRes = await pool.query(`SELECT id FROM companies WHERE id = $1 LIMIT 1`, [requested]).catch(() => null);
-      if (!cRes?.rowCount) {
-        socket.send(JSON.stringify({ type: 'error', error: 'company_not_found', message: '所选公司不存在' }));
-        socket.close(1008, 'company_not_found');
-        return;
-      }
-      subscribedCompanyId = requested;
-    } else {
-      const first = await pool.query(
-        `SELECT c.id FROM companies c
-         ORDER BY (SELECT count(*) FROM employees e WHERE e.company_id = c.id AND e.active = TRUE) DESC, c.created_at ASC
-         LIMIT 1`
-      ).catch(() => null);
-      subscribedCompanyId = (first?.rows[0]?.id as string | undefined) || null;
-    }
-
-    if (!subscribedCompanyId) {
-      socket.close(1008, 'no_company');
-      return;
-    }
-
-    const handler = (ev: LedgerEventRecord) => {
-      if (socket.readyState === 1 && ev.company_id === subscribedCompanyId) {
-        socket.send(JSON.stringify({ type: 'ledger.event', event: ev }));
-      }
-    };
-    realtimeBus.on('ledger.event', handler);
-    socket.send(JSON.stringify({
-      type: 'connected',
-      companyId: subscribedCompanyId,
-      message: 'Agenment 事件账本实时通道已连接（已按当前公司隔离订阅）'
-    }));
-    socket.on('close', () => {
-      realtimeBus.off('ledger.event', handler);
-    });
-  });
+  if (embeddedMode && bus && cache) {
+    await registerIdentityAuthRoutes(app, { pool });
+    await registerLedgerRealtimeRoutes(app, { pool, bus, cache });
+  }
 
   await registerCompanyRoutes(app);
   await registerOrgRoutes(app);
@@ -173,7 +171,6 @@ export async function buildApp(): Promise<BuiltApp> {
   await registerCostRoutes(app);
   await registerLockRoutes(app);
   await registerSecretRoutes(app);
-  await registerLedgerAndBuildingRoutes(app);
   await registerFeishuAndVoiceRoutes(app);
   await registerOpsRoutes(app, { runtimeRegistry, workstationRegistry });
   await registerRuntimeOpsRoutes(app, runtimeRegistry);
@@ -181,6 +178,10 @@ export async function buildApp(): Promise<BuiltApp> {
   await registerProjectRoutes(app);
 
   app.addHook('onClose', async () => {
+    realtimeBus.off('ledger.event', localBridge);
+    outboxRelay?.stop();
+    if (bus) await bus.close();
+    if (cache) await cache.close();
     await runtimeRegistry.closeAll();
   });
 

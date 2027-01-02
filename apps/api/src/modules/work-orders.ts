@@ -17,9 +17,9 @@ import {
 } from '@agenment/runtime-adapters';
 import type { WorkstationProviderRegistry } from '@agenment/workstation-providers';
 import { pool, withTx } from '../db/pool.js';
-import { requireRoles, resolveContext } from '../lib/auth.js';
+import { hasFullCompanyVisibility, requireRoles, resolveContext } from '../lib/auth.js';
 import { sha256Hex } from '../lib/crypto.js';
-import { appendLedgerEvent } from '../lib/events.js';
+import { appendLedgerEvent, createInboxNotification } from '../lib/events.js';
 import {
   assertProjectInCompany,
   assertUuidParam,
@@ -56,6 +56,20 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
       assertUuidParam(projectId, '项目 ID');
       params.push(projectId);
       filterSql += ` AND w.project_id = $${params.length}`;
+    }
+    if (!hasFullCompanyVisibility(actor) && actor.employeeId) {
+      params.push(actor.employeeId);
+      const empIdx = params.length;
+      params.push(actor.departmentId);
+      const deptIdx = params.length;
+      filterSql += ` AND (
+        w.assignee_id = $${empIdx}
+        OR w.reviewer_id = $${empIdx}
+        OR w.dispatcher_id = $${empIdx}
+        OR a.department_id = $${deptIdx}
+        OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = w.project_id AND pm.employee_id = $${empIdx})
+        OR EXISTS (SELECT 1 FROM projects prj WHERE prj.id = w.project_id AND prj.lead_employee_id = $${empIdx})
+      )`;
     }
     const res = await pool.query(
       `SELECT w.*,
@@ -202,7 +216,8 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     const body = z.object({
       deliverableSpec: z.string().min(2),
       dueAt: z.string().min(4),
-      acceptanceCriteria: z.array(z.string().min(1)).min(1)
+      acceptanceCriteria: z.array(z.string().min(1)).min(1),
+      expectedVersion: z.number().int().positive().optional()
     }).parse(req.body);
 
     const updated = await withTx(async (client) => {
@@ -214,6 +229,12 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
         throw Object.assign(new Error('工单不存在或不属于当前公司'), { statusCode: 404, code: 'work_order_not_found' });
       }
       const wo = woRes.rows[0];
+      if (body.expectedVersion !== undefined && Number(wo.version || 1) !== body.expectedVersion) {
+        throw Object.assign(
+          new Error(`工单已被他人更新（当前版本 v${wo.version}，提交版本 v${body.expectedVersion}），请刷新后重试`),
+          { statusCode: 409, code: 'version_conflict' }
+        );
+      }
       if (wo.status === 'delivered') {
         throw Object.assign(new Error('已交付工单为终态，禁止修改'), { statusCode: 400, code: 'terminal_state_locked' });
       }
@@ -229,6 +250,7 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
              acceptance_locked = TRUE,
              clarification_questions = '[]'::jsonb,
              status = 'intake',
+             version = version + 1,
              updated_at = NOW()
          WHERE id = $1 AND company_id = $5 RETURNING *`,
         [id, body.deliverableSpec, body.dueAt, JSON.stringify(body.acceptanceCriteria), actor.companyId]
@@ -315,10 +337,10 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     if (!assignee || !reviewer) {
       return reply.code(404).send({ error: 'employee_not_found', message: '施工者或检查者不存在、已停用或不属于当前公司' });
     }
-    if (assignee.id === reviewer.id || assignee.title === reviewer.title) {
+    if (assignee.id === reviewer.id) {
       return reply.code(400).send({
         error: 'same_position_review_forbidden',
-        message: '施工者与检查者必须是不同岗位，不能自己查自己'
+        message: '施工者与检查者不能为同一人，禁止自己查自己'
       });
     }
 
@@ -573,6 +595,16 @@ export async function registerWorkOrderRoutes(app: FastifyInstance, deps: WorkOr
     );
 
     await syncWorkItemForOrder(actor.companyId, wo.id, wo.title, 'in_progress', assignee.id, wo.project_id);
+    await createInboxNotification({
+      companyId: actor.companyId,
+      recipientEmployeeId: assignee.id,
+      category: 'assigned',
+      entityType: 'work_order',
+      entityId: wo.id,
+      title: `新派工单：${wo.code} ${wo.title}`,
+      summary: `检查员：${reviewer.name}（${reviewer.title}）`,
+      priority: 'normal'
+    });
     await appendLedgerEvent({
       companyId: actor.companyId,
       eventType: 'work_order.dispatched',

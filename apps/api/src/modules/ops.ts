@@ -17,7 +17,11 @@ const BACKUP_TABLES_ORDER = [
   'company_code_counters',
   'departments',
   'employees',
+  'company_memberships',
   'projects',
+  'project_members',
+  'virtual_teams',
+  'virtual_team_members',
   'employee_templates',
   'workflows',
   'workflow_versions',
@@ -33,7 +37,12 @@ const BACKUP_TABLES_ORDER = [
   'workflow_node_runs',
   'employee_memories',
   'approval_policies',
+  'approval_chains',
+  'approval_delegations',
   'approval_requests',
+  'approval_request_steps',
+  'inbox_items',
+  'notification_preferences',
   'escalations',
   'deliverables',
   'employee_meetings',
@@ -74,6 +83,16 @@ async function selectCompanyRows(table: BackupTable, companyId: string): Promise
         `SELECT g.* FROM secret_grants g JOIN secrets s ON s.id = g.secret_id WHERE s.company_id = $1`,
         [companyId]
       )).rows;
+    case 'project_members':
+      return (await pool.query(
+        `SELECT pm.* FROM project_members pm JOIN projects p ON p.id = pm.project_id WHERE p.company_id = $1`,
+        [companyId]
+      )).rows;
+    case 'virtual_team_members':
+      return (await pool.query(
+        `SELECT vtm.* FROM virtual_team_members vtm JOIN virtual_teams vt ON vt.id = vtm.team_id WHERE vt.company_id = $1`,
+        [companyId]
+      )).rows;
     default:
       return (await pool.query(`SELECT * FROM ${table} WHERE company_id = $1`, [companyId])).rows;
   }
@@ -102,6 +121,18 @@ async function deleteCompanyRows(client: import('pg').PoolClient, table: BackupT
     case 'secret_grants':
       await client.query(
         `DELETE FROM secret_grants WHERE secret_id IN (SELECT id FROM secrets WHERE company_id = $1)`,
+        [companyId]
+      );
+      return;
+    case 'project_members':
+      await client.query(
+        `DELETE FROM project_members WHERE project_id IN (SELECT id FROM projects WHERE company_id = $1)`,
+        [companyId]
+      );
+      return;
+    case 'virtual_team_members':
+      await client.query(
+        `DELETE FROM virtual_team_members WHERE team_id IN (SELECT id FROM virtual_teams WHERE company_id = $1)`,
         [companyId]
       );
       return;

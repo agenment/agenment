@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
-import { resolveContext } from '../lib/auth.js';
+import { hasFullCompanyVisibility, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
 import { assertEmployeeInCompany } from '../lib/tenant.js';
 
@@ -46,13 +46,35 @@ export async function assembleDispatchContext(
 export async function registerMemoryRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/handbooks', async (req) => {
     const actor = await resolveContext(req);
+    if (hasFullCompanyVisibility(actor)) {
+      const res = await pool.query(
+        `SELECT h.*, w.code AS source_work_order_code
+         FROM company_handbooks h
+         LEFT JOIN work_orders w ON w.id = h.source_work_order_id
+         WHERE h.company_id = $1 AND h.active = TRUE
+         ORDER BY h.auto_captured DESC, h.updated_at DESC`,
+        [actor.companyId]
+      );
+      return { handbooks: res.rows };
+    }
+    const deptCodeRes = actor.departmentId
+      ? await pool.query(`SELECT code FROM departments WHERE id = $1`, [actor.departmentId])
+      : null;
+    const allowedScopes = Array.from(
+      new Set([
+        'global',
+        ...(actor.allowedDocScopes || []),
+        ...(deptCodeRes?.rows[0]?.code ? [String(deptCodeRes.rows[0].code)] : [])
+      ])
+    );
     const res = await pool.query(
       `SELECT h.*, w.code AS source_work_order_code
        FROM company_handbooks h
        LEFT JOIN work_orders w ON w.id = h.source_work_order_id
        WHERE h.company_id = $1 AND h.active = TRUE
+         AND h.scope_tag = ANY($2::text[])
        ORDER BY h.auto_captured DESC, h.updated_at DESC`,
-      [actor.companyId]
+      [actor.companyId, allowedScopes]
     );
     return { handbooks: res.rows };
   });

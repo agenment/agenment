@@ -6,12 +6,26 @@ import {
   formatDepartmentGroupLabel
 } from '@agenment/shared';
 import { pool, withTx } from '../db/pool.js';
-import { requireRoles, resolveContext } from '../lib/auth.js';
+import { requireRoles, resolveContext, resolveOptionalCallerIdentity } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
 import { assertUuidParam } from '../lib/tenant.js';
 
 export async function registerCompanyRoutes(app: FastifyInstance): Promise<void> {
-  app.get('/api/companies', async () => {
+  app.get('/api/companies', async (req) => {
+    const caller = await resolveOptionalCallerIdentity(req);
+    if (caller.authenticated && !caller.isPlatformAdmin && Array.isArray(caller.allowedCompanyIds)) {
+      if (caller.allowedCompanyIds.length === 0) return { companies: [] };
+      const res = await pool.query(
+        `SELECT c.*,
+                (SELECT count(*)::int FROM employees e WHERE e.company_id = c.id AND e.active = TRUE) AS employee_count,
+                (SELECT count(*)::int FROM work_orders w WHERE w.company_id = c.id) AS work_order_count
+         FROM companies c
+         WHERE c.id = ANY($1::uuid[])
+         ORDER BY employee_count DESC, c.created_at ASC`,
+        [caller.allowedCompanyIds]
+      );
+      return { companies: res.rows };
+    }
     const res = await pool.query(
       `SELECT c.*,
               (SELECT count(*)::int FROM employees e WHERE e.company_id = c.id AND e.active = TRUE) AS employee_count,

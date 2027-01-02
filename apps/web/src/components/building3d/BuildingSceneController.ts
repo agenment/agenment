@@ -185,6 +185,8 @@ export class BuildingSceneController {
   private rooftopSignMat: THREE.MeshStandardMaterial | null = null;
   private floorFasciaMats: Array<{ mat: THREE.MeshStandardMaterial; baseColor: number }> = [];
   private paused = false;
+  private pageHidden = typeof document !== 'undefined' ? document.hidden : false;
+  private contextLost = false;
   private floorStackIndex = new Map<number, number>();
   private floorMetaByNo = new Map<
     number,
@@ -356,8 +358,13 @@ export class BuildingSceneController {
     this.renderer.domElement.addEventListener('pointerup', this.onPointerUp);
     this.renderer.domElement.addEventListener('pointermove', this.onPointerMove);
     this.renderer.domElement.addEventListener('pointerleave', this.onPointerLeave);
+    this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestored);
     this.controls.addEventListener('start', this.onUserOrbitStart);
     window.addEventListener('resize', this.onResize);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
 
     this.animate();
   }
@@ -1504,8 +1511,37 @@ export class BuildingSceneController {
     }
   }
 
+  private onVisibilityChange = () => {
+    this.pageHidden = typeof document !== 'undefined' && document.hidden;
+    if (!this.pageHidden && !this.paused && !this.disposed && !this.contextLost) {
+      this.lastFrameTime = performance.now();
+      cancelAnimationFrame(this.rafId);
+      this.rafId = requestAnimationFrame(this.animate);
+    } else if (this.pageHidden) {
+      cancelAnimationFrame(this.rafId);
+    }
+  };
+
+  private onContextLost = (e: Event) => {
+    e.preventDefault();
+    this.contextLost = true;
+    cancelAnimationFrame(this.rafId);
+  };
+
+  private onContextRestored = () => {
+    this.contextLost = false;
+    if (this.currentSnapshot) {
+      this.currentStructureKey = '';
+      this.updateSnapshot(this.currentSnapshot);
+    }
+    if (!this.paused && !this.disposed && !this.pageHidden) {
+      this.lastFrameTime = performance.now();
+      this.rafId = requestAnimationFrame(this.animate);
+    }
+  };
+
   private animate = () => {
-    if (this.disposed || this.paused) return;
+    if (this.disposed || this.paused || this.pageHidden || this.contextLost) return;
     this.rafId = requestAnimationFrame(this.animate);
 
     const now = performance.now();
@@ -2902,10 +2938,15 @@ export class BuildingSceneController {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResize);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     this.renderer.domElement.removeEventListener('pointerup', this.onPointerUp);
     this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove);
     this.renderer.domElement.removeEventListener('pointerleave', this.onPointerLeave);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.controls.removeEventListener('start', this.onUserOrbitStart);
     this.clearBuilding();
     this.disposeGroup(this.interactionRoot);

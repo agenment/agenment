@@ -24,3 +24,18 @@ export async function withTx<T>(fn: (client: pg.PoolClient) => Promise<T>): Prom
     client.release();
   }
 }
+
+/**
+ * Executes a PostgreSQL transaction with `app.current_company_id` bound locally,
+ * activating database-level Row-Level Security (FORCE ROW LEVEL SECURITY) across all tenant tables.
+ */
+export async function withTenantTx<T>(
+  companyId: string,
+  fn: (client: pg.PoolClient) => Promise<T>
+): Promise<T> {
+  return withTx(async (client) => {
+    await client.query(`SET LOCAL ROLE agenment_app`);
+    await client.query(`SELECT set_config('app.current_company_id', $1, true)`, [companyId]);
+    return fn(client);
+  });
+}

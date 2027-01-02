@@ -85,7 +85,7 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     const body = z.object({
       code: z.string().min(2).max(32),
       name: z.string().min(1).max(60),
-      floorNo: z.number().int().min(1).max(12).optional()
+      floorNo: z.number().int().min(1).max(64).optional()
     }).parse(req.body);
 
     const existingFloorsRes = await pool.query(
@@ -97,10 +97,10 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     const nextExpectedFloor = maxFloor + 1;
     const targetFloorNo = body.floorNo ?? nextExpectedFloor;
 
-    if (targetFloorNo > 12) {
+    if (targetFloorNo > 64) {
       return reply.code(400).send({
         error: 'max_floors_reached',
-        message: '单家公司大楼最多支持 12 层'
+        message: '单家公司大楼最多支持 64 层，跨部门协作建议创建虚拟项目组'
       });
     }
     if (existingFloors.includes(targetFloorNo)) {
@@ -429,13 +429,18 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
       companyId: actor.companyId,
       companySlug: actor.companySlug,
       employeeId: row.id,
+      departmentId: null,
       code: row.code,
       name: row.name,
       title: row.title,
       roleType: row.role_type,
+      orgRole: 'member',
+      userId: null,
       isHuman: Boolean(row.is_human),
       isSuperAdmin: false,
+      isPlatformAdmin: false,
       isBootstrapActor: false,
+      authenticated: false,
       allowedTools: Array.isArray(row.allowed_tools) ? row.allowed_tools : [],
       allowedDocScopes: Array.isArray(row.allowed_doc_scopes) ? row.allowed_doc_scopes : []
     };
@@ -734,6 +739,113 @@ export async function registerOrgRoutes(app: FastifyInstance): Promise<void> {
     const id = assertUuidParam((req.params as { id: string }).id, '排班 ID');
     const del = await pool.query(`DELETE FROM schedules WHERE id = $1 AND company_id = $2 RETURNING id`, [id, actor.companyId]);
     if (!del.rowCount) return reply.code(404).send({ error: 'schedule_not_found', message: '排班不存在或不属于当前公司' });
+    return { ok: true };
+  });
+
+  // Cross-department Virtual Teams (breaks rigid 1-floor-1-department org limit)
+  app.get('/api/virtual-teams', async (req) => {
+    const actor = await resolveContext(req);
+    const res = await pool.query(
+      `SELECT vt.*,
+              le.name AS lead_name, le.title AS lead_title,
+              p.code AS project_code, p.name AS project_name,
+              COALESCE((
+                SELECT json_agg(
+                  json_build_object(
+                    'employeeId', e.id, 'code', e.code, 'name', e.name, 'title', e.title,
+                    'departmentName', d.name, 'floorNo', d.floor_no, 'teamRole', vtm.team_role
+                  ) ORDER BY d.floor_no DESC, e.code ASC
+                )
+                FROM virtual_team_members vtm
+                JOIN employees e ON e.id = vtm.employee_id AND e.active = TRUE
+                JOIN departments d ON d.id = e.department_id
+                WHERE vtm.team_id = vt.id
+              ), '[]'::json) AS members
+       FROM virtual_teams vt
+       LEFT JOIN employees le ON le.id = vt.lead_employee_id
+       LEFT JOIN projects p ON p.id = vt.project_id
+       WHERE vt.company_id = $1
+       ORDER BY vt.created_at DESC`,
+      [actor.companyId]
+    );
+    return { virtualTeams: res.rows };
+  });
+
+  app.post('/api/virtual-teams', async (req, reply) => {
+    const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const body = z.object({
+      code: z.string().min(2).max(32).regex(/^[a-z0-9-]+$/),
+      name: z.string().min(2).max(80),
+      purpose: z.string().max(400).optional().default(''),
+      projectId: z.string().uuid().nullable().optional(),
+      leadEmployeeId: z.string().uuid().nullable().optional(),
+      memberIds: z.array(z.string().uuid()).optional().default([])
+    }).parse(req.body);
+
+    if (body.leadEmployeeId) {
+      await assertEmployeeInCompany(actor.companyId, body.leadEmployeeId, { label: '虚拟组负责人' });
+    }
+    const team = await withTx(async (client) => {
+      const created = await client.query(
+        `INSERT INTO virtual_teams (company_id, code, name, purpose, project_id, lead_employee_id)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [actor.companyId, body.code, body.name.trim(), body.purpose.trim(), body.projectId ?? null, body.leadEmployeeId ?? (actor.employeeId || null)]
+      );
+      const t = created.rows[0];
+      const allMembers = new Set<string>(body.memberIds);
+      if (t.lead_employee_id) allMembers.add(String(t.lead_employee_id));
+      for (const empId of allMembers) {
+        await client.query(
+          `INSERT INTO virtual_team_members (team_id, employee_id, team_role)
+           SELECT $1, id, $3 FROM employees WHERE id = $2 AND company_id = $4 AND active = TRUE
+           ON CONFLICT (team_id, employee_id) DO NOTHING`,
+          [t.id, empId, empId === t.lead_employee_id ? 'lead' : 'member', actor.companyId]
+        );
+      }
+      await appendLedgerEvent({
+        companyId: actor.companyId,
+        eventType: 'virtual_team.created',
+        actorId: actor.employeeId || null,
+        entityType: 'virtual_team',
+        entityId: t.id,
+        payload: { code: t.code, name: t.name, memberCount: allMembers.size }
+      }, client);
+      return t;
+    });
+    return reply.code(201).send({ virtualTeam: team });
+  });
+
+  app.post('/api/virtual-teams/:id/members', async (req, reply) => {
+    const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const id = assertUuidParam((req.params as { id: string }).id, '虚拟组 ID');
+    const body = z.object({
+      employeeId: z.string().uuid(),
+      teamRole: z.enum(['lead', 'member', 'reviewer']).optional().default('member')
+    }).parse(req.body);
+    const check = await pool.query(`SELECT id FROM virtual_teams WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
+    if (!check.rowCount) return reply.code(404).send({ error: 'virtual_team_not_found' });
+    await assertEmployeeInCompany(actor.companyId, body.employeeId, { label: '成员' });
+    await pool.query(
+      `INSERT INTO virtual_team_members (team_id, employee_id, team_role)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (team_id, employee_id) DO UPDATE SET team_role = EXCLUDED.team_role`,
+      [id, body.employeeId, body.teamRole]
+    );
+    return reply.code(201).send({ ok: true });
+  });
+
+  app.delete('/api/virtual-teams/:id/members/:employeeId', async (req, reply) => {
+    const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const id = assertUuidParam((req.params as { id: string }).id, '虚拟组 ID');
+    const empId = assertUuidParam((req.params as { employeeId: string }).employeeId, '员工 ID');
+    await pool.query(
+      `DELETE FROM virtual_team_members vtm USING virtual_teams vt
+       WHERE vtm.team_id = vt.id AND vt.company_id = $1 AND vtm.team_id = $2 AND vtm.employee_id = $3`,
+      [actor.companyId, id, empId]
+    );
     return { ok: true };
   });
 }

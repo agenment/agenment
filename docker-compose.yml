@@ -17,6 +17,28 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    container_name: agenment-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats:
+    image: nats:2-alpine
+    container_name: agenment-nats
+    restart: unless-stopped
+    command: ["-js", "-m", "8222"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     image: ${AGENMENT_API_IMAGE:-ghcr.io/agenment/agenment-api:${AGENMENT_IMAGE_TAG:-latest}}
     build:
@@ -30,10 +52,14 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      PORT: 3100
+      PORT: 3103
       HOST: 0.0.0.0
+      DISABLE_EMBEDDED_GATEWAY_ROUTES: "true"
       DATABASE_URL: postgresql://${POSTGRES_USER:-agenment}:${POSTGRES_PASSWORD:-agenment_dev_pass}@postgres:5432/${POSTGRES_DB:-agenment}
       MASTER_SECRET_KEY: ${MASTER_SECRET_KEY:-agenment-local-dev-only-change-in-prod}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
+      AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
+      AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
       TELEMETRY_ENABLED: "false"
       EGRESS_STRICT_MODE: ${EGRESS_STRICT_MODE:-false}
@@ -51,10 +77,101 @@ services:
       PVE_URL: ${PVE_URL:-}
       PVE_TOKEN: ${PVE_TOKEN:-}
       PVE_NODE: ${PVE_NODE:-}
-    ports:
-      - "${API_PORT:-3100}:3100"
     volumes:
       - agenment_backups:/app/backups
+
+  identity-auth:
+    image: ${AGENMENT_IDENTITY_IMAGE:-ghcr.io/agenment/agenment-identity-auth:${AGENMENT_IMAGE_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: identity-auth
+        SERVICE_PORT: 3101
+    container_name: agenment-identity-auth
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      PORT: 3101
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agenment}:${POSTGRES_PASSWORD:-agenment_dev_pass}@postgres:5432/${POSTGRES_DB:-agenment}
+      MASTER_SECRET_KEY: ${MASTER_SECRET_KEY:-agenment-local-dev-only-change-in-prod}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
+      AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
+      AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
+      AGENMENT_SSO_CALLBACK_SECRET: ${AGENMENT_SSO_CALLBACK_SECRET:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
+      TELEMETRY_ENABLED: "false"
+
+  ledger-realtime:
+    image: ${AGENMENT_REALTIME_IMAGE:-ghcr.io/agenment/agenment-ledger-realtime:${AGENMENT_IMAGE_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: ledger-realtime
+        SERVICE_PORT: 3102
+    container_name: agenment-ledger-realtime
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      PORT: 3102
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agenment}:${POSTGRES_PASSWORD:-agenment_dev_pass}@postgres:5432/${POSTGRES_DB:-agenment}
+      REDIS_URL: redis://redis:6379
+      NATS_URL: nats://nats:4222
+      MASTER_SECRET_KEY: ${MASTER_SECRET_KEY:-agenment-local-dev-only-change-in-prod}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
+      AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
+      AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
+      TELEMETRY_ENABLED: "false"
+
+  gateway:
+    image: ${AGENMENT_GATEWAY_IMAGE:-ghcr.io/agenment/agenment-gateway:${AGENMENT_IMAGE_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: gateway
+        SERVICE_PORT: 3100
+    container_name: agenment-gateway
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      identity-auth:
+        condition: service_healthy
+      ledger-realtime:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      PORT: 3100
+      HOST: 0.0.0.0
+      REDIS_URL: redis://redis:6379
+      IDENTITY_AUTH_URL: http://identity-auth:3101
+      LEDGER_REALTIME_URL: http://ledger-realtime:3102
+      CORE_API_URL: http://api:3103
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
+      AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
+      AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "${API_PORT:-3100}:3100"
 
   web:
     image: ${AGENMENT_WEB_IMAGE:-ghcr.io/agenment/agenment-web:${AGENMENT_IMAGE_TAG:-latest}}
@@ -64,7 +181,8 @@ services:
     container_name: agenment-web
     restart: unless-stopped
     depends_on:
-      - api
+      gateway:
+        condition: service_healthy
     ports:
       - "${WEB_PORT:-5179}:80"
 

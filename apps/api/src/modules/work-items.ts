@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { formatWorkOrderStatus } from '@agenment/shared';
 import { pool, withTx } from '../db/pool.js';
-import { resolveContext } from '../lib/auth.js';
+import { hasFullCompanyVisibility, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
 import {
   assertDepartmentInCompany,
@@ -54,6 +54,19 @@ export async function registerWorkItemRoutes(app: FastifyInstance): Promise<void
     if (q.search && q.search.trim()) {
       params.push(`%${q.search.trim()}%`);
       sql += ` AND (wi.title ILIKE $${params.length} OR wi.description ILIKE $${params.length})`;
+    }
+    if (!hasFullCompanyVisibility(actor) && actor.employeeId) {
+      params.push(actor.employeeId);
+      const empIdx = params.length;
+      params.push(actor.departmentId);
+      const deptIdx = params.length;
+      sql += ` AND (
+        wi.owner_id = $${empIdx}
+        OR wi.department_id = $${deptIdx}
+        OR w.assignee_id = $${empIdx}
+        OR w.reviewer_id = $${empIdx}
+        OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = COALESCE(wi.project_id, w.project_id) AND pm.employee_id = $${empIdx})
+      )`;
     }
     sql += ` ORDER BY wi.position ASC, wi.updated_at DESC`;
     const res = await pool.query(sql, params);
