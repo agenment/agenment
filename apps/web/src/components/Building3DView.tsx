@@ -350,9 +350,11 @@ export const Building3DView: React.FC<Props> = ({
     const validFrom = allDesks.some((d) => d.employeeId === chatFromId);
     const validTo = allDesks.some((d) => d.employeeId === chatToId);
     if (!validFrom || !validTo || chatFromId === chatToId) {
-      const first = allDesks.find((d) => d.code === 'EMP-011') || allDesks[allDesks.length - 1];
+      const first =
+        allDesks.find((d) => d.roleType === 'worker') ||
+        allDesks[allDesks.length - 1];
       const second =
-        allDesks.find((d) => d.code === 'EMP-015' && d.employeeId !== first.employeeId) ||
+        allDesks.find((d) => d.roleType === 'reviewer' && d.employeeId !== first.employeeId) ||
         allDesks.find((d) => d.employeeId !== first.employeeId) ||
         allDesks[0];
       setChatFromId(first.employeeId);
@@ -954,7 +956,7 @@ export const Building3DView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Top-Left HUD: Live Ledger + 19-Person Headcount + Drag Mode + Vertical Lift + Zoom Controls */}
+      {/* Top-Left HUD: Live Ledger + Headcount + Drag Mode + Vertical Lift + Zoom Controls */}
       <div className="absolute top-4 left-4 z-10 flex flex-col items-start gap-2.5 pointer-events-none">
         {snapshot && (
           <div className="pointer-events-auto flex items-center gap-2 flex-wrap">

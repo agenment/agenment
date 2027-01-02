@@ -54,13 +54,35 @@ function h(extra?: Record<string, string>) {
   return { 'x-company-id': primaryCompanyId, ...extra };
 }
 
-test('1. 预置 19 岗位（1 人类总监 + 18 AI）与多公司严格隔离', async () => {
-  const r1 = await app.inject({ method: 'GET', url: '/api/employees', headers: h() });
+test('1. 标准互联网公司起步编制与多公司严格隔离', async () => {
+  const [r1, d1, p1, w1, t1] = await Promise.all([
+    app.inject({ method: 'GET', url: '/api/employees', headers: h() }),
+    app.inject({ method: 'GET', url: '/api/departments', headers: h() }),
+    app.inject({ method: 'GET', url: '/api/projects', headers: h() }),
+    app.inject({ method: 'GET', url: '/api/workflows', headers: h() }),
+    app.inject({ method: 'GET', url: '/api/templates', headers: h() })
+  ]);
   assert.equal(r1.statusCode, 200);
-  const emps1 = r1.json().employees as Array<{ is_human: boolean; code: string }>;
-  assert.equal(emps1.length, 19);
+  const emps1 = r1.json().employees as Array<{ is_human: boolean; code: string; title: string; system_prompt: string }>;
+  const depts1 = d1.json().departments as Array<{ code: string; name: string }>;
+  assert.equal(depts1.length, 5);
+  assert.deepEqual(
+    depts1.map((d) => d.code).sort(),
+    ['executive', 'operations', 'product', 'qa', 'tech']
+  );
+  assert.equal(emps1.length, 14);
   assert.equal(emps1.filter((e) => e.is_human).length, 1);
-  assert.equal(emps1.filter((e) => !e.is_human).length, 18);
+  assert.equal(emps1.filter((e) => !e.is_human).length, 13);
+
+  // Zero legacy research terminology across seeded org, projects, workflows & templates
+  const combinedText = [
+    ...depts1.map((d) => `${d.code}:${d.name}`),
+    ...emps1.map((e) => `${e.title}:${e.system_prompt}`),
+    JSON.stringify(p1.json()),
+    JSON.stringify(w1.json()),
+    JSON.stringify(t1.json())
+  ].join('\n');
+  assert.ok(!combinedText.includes('科研'), 'seeded data must not contain 科研 terminology');
 
   const r2 = await app.inject({
     method: 'GET',
@@ -120,8 +142,8 @@ test('2. 员工模板一键复制到新部门与排班冲突检测', async () =>
 
 test('3. 工单状态机铁律：不清先问、验收标准锁死、异岗检查、无证据不进检查、打回自动沉淀手册', async () => {
   const emps = (await app.inject({ method: 'GET', url: '/api/employees', headers: h() })).json().employees;
-  const worker = emps.find((e: { code: string }) => e.code === 'EMP-013');
-  const reviewer = emps.find((e: { code: string }) => e.code === 'EMP-005');
+  const worker = emps.find((e: { code: string }) => e.code === 'EMP-008');
+  const reviewer = emps.find((e: { code: string }) => e.code === 'EMP-010');
 
   // 3.1 Vague request -> need_clarify
   const intakeRes = await app.inject({
@@ -300,9 +322,9 @@ test('4. 工作流假数据试运行门禁、版本历史、热切换 OpenMausBo
       graph: {
         nodes: [
           { id: 's', type: 'start', label: '开始', x: 0, y: 0, config: {} },
-          { id: 'e1', type: 'employee', label: '研发施工', x: 150, y: 0, config: { employeeCode: 'EMP-013' } },
-          { id: 'r1', type: 'review', label: '检查打回测试', x: 300, y: 0, config: { reviewerCode: 'EMP-005', backToNodeId: 'e1', maxLoops: 2 } },
-          { id: 'b1', type: 'boss_approval', label: '老板批准', x: 450, y: 0, config: { actionType: 'code_merge' } },
+          { id: 'e1', type: 'employee', label: '研发施工', x: 150, y: 0, config: { employeeCode: 'EMP-008' } },
+          { id: 'r1', type: 'review', label: '检查打回测试', x: 300, y: 0, config: { reviewerCode: 'EMP-010', backToNodeId: 'e1', maxLoops: 2 } },
+          { id: 'b1', type: 'boss_approval', label: '总经理批准', x: 450, y: 0, config: { actionType: 'code_merge' } },
           { id: 'end', type: 'end', label: '结束', x: 600, y: 0, config: {} }
         ],
         edges: [
@@ -368,9 +390,9 @@ test('4. 工作流假数据试运行门禁、版本历史、热切换 OpenMausBo
     payload: { runtimeAdapter: 'openmausbot' }
   });
 
-  // 4.5 Model Gateway automatic fallback chain on primary outage (using AI employee EMP-013)
+  // 4.5 Model Gateway automatic fallback chain on primary outage (using AI employee EMP-008)
   const emps = (await app.inject({ method: 'GET', url: '/api/employees', headers: h() })).json().employees;
-  const aiWorker = emps.find((e: { code: string }) => e.code === 'EMP-013');
+  const aiWorker = emps.find((e: { code: string }) => e.code === 'EMP-008');
   const gwRes = await app.inject({
     method: 'POST',
     url: '/api/model-gateway/invoke',
@@ -385,13 +407,13 @@ test('4. 工作流假数据试运行门禁、版本历史、热切换 OpenMausBo
 
 test('6. 权限范围校验（员工只能看授权资料与工具）与预算超限自动停派告警', async () => {
   const emps = (await app.inject({ method: 'GET', url: '/api/employees', headers: h() })).json().employees;
-  const lobby = emps.find((e: { code: string }) => e.code === 'EMP-019');
-  const reviewer = emps.find((e: { code: string }) => e.code === 'EMP-005');
+  const opsStaff = emps.find((e: { code: string }) => e.code === 'EMP-014');
+  const reviewer = emps.find((e: { code: string }) => e.code === 'EMP-010');
 
-  // EMP-019 (lobby) has allowedDocScopes=['company_handbook','lobby'], NOT 'finance'
+  // EMP-014 (operations) has allowedDocScopes=['company_handbook','operations'], NOT 'finance'
   const permDenied = await app.inject({
     method: 'POST',
-    url: `/api/employees/${lobby.id}/authorize-check`,
+    url: `/api/employees/${opsStaff.id}/authorize-check`,
     headers: h(),
     payload: { docScope: 'finance', tool: 'backup_manage' }
   });
@@ -400,12 +422,12 @@ test('6. 权限范围校验（员工只能看授权资料与工具）与预算�
   assert.equal(permDenied.json().scopeAllowed, false);
   assert.equal(permDenied.json().toolAllowed, false);
 
-  // Set tiny budget on EMP-017 (finance) below spent or invoke until over budget -> dispatch blocked 402!
-  const emp013 = emps.find((e: { code: string }) => e.code === 'EMP-013');
-  const origBudget = Number(emp013.monthly_budget_usd);
+  // Set tiny budget on EMP-008 below spent -> dispatch blocked 402!
+  const emp008 = emps.find((e: { code: string }) => e.code === 'EMP-008');
+  const origBudget = Number(emp008.monthly_budget_usd);
   await app.inject({
     method: 'PATCH',
-    url: `/api/employees/${emp013.id}`,
+    url: `/api/employees/${emp008.id}`,
     headers: h(),
     payload: { monthlyBudgetUsd: 0.01 }
   });
@@ -425,14 +447,14 @@ test('6. 权限范围校验（员工只能看授权资料与工具）与预算�
     method: 'POST',
     url: `/api/work-orders/${wo.id}/dispatch`,
     headers: h(),
-    payload: { assigneeId: emp013.id, reviewerId: reviewer.id }
+    payload: { assigneeId: emp008.id, reviewerId: reviewer.id }
   });
   assert.equal(blocked.statusCode, 402);
   assert.equal(blocked.json().error, 'budget_exceeded');
   // Restore budget
   await app.inject({
     method: 'PATCH',
-    url: `/api/employees/${emp013.id}`,
+    url: `/api/employees/${emp008.id}`,
     headers: h(),
     payload: { monthlyBudgetUsd: origBudget }
   });
@@ -440,9 +462,9 @@ test('6. 权限范围校验（员工只能看授权资料与工具）与预算�
 
 test('7. 数字员工走动交流、组织会议归档纪要与 Magpie 目录接口', async () => {
   const emps = (await app.inject({ method: 'GET', url: '/api/employees', headers: h() })).json().employees;
-  const host = emps.find((e: { code: string }) => e.code === 'EMP-004');
-  const dev = emps.find((e: { code: string }) => e.code === 'EMP-013');
-  const rev = emps.find((e: { code: string }) => e.code === 'EMP-005');
+  const host = emps.find((e: { code: string }) => e.code === 'EMP-002');
+  const dev = emps.find((e: { code: string }) => e.code === 'EMP-008');
+  const rev = emps.find((e: { code: string }) => e.code === 'EMP-010');
 
   // Peer walk-over interaction
   const inter = await app.inject({
@@ -500,12 +522,12 @@ test('7. 数字员工走动交流、组织会议归档纪要与 Magpie 目录接
 });
 
 test('5. 3D 真实账本状态派生与过期标未知、语音派活、追加账本不可变、外呼切断、整机备份恢复与崩溃回放', async () => {
-  // 5.1 3D Building snapshot: EMP-007 heartbeat > 1800s ago MUST be unknown_stale!
+  // 5.1 3D Building snapshot: EMP-004 heartbeat > 1800s ago MUST be unknown_stale!
   const snapRes = await app.inject({ method: 'GET', url: '/api/building/snapshot', headers: h() });
   assert.equal(snapRes.statusCode, 200);
   const allDesks = snapRes.json().floors.flatMap((f: { desks: Array<{ code: string; visualState: string }> }) => f.desks);
-  const emp007 = allDesks.find((d: { code: string }) => d.code === 'EMP-007');
-  assert.equal(emp007.visualState, 'unknown_stale');
+  const emp004 = allDesks.find((d: { code: string }) => d.code === 'EMP-004');
+  assert.equal(emp004.visualState, 'unknown_stale');
 
   // 5.2 Voice dispatch creates structured work order
   const voiceRes = await app.inject({
@@ -588,21 +610,21 @@ test('6. 中性预设名称、部门手册作用域隔离、四道质量闸门�
   const emps = r1.json().employees as Array<{ id: string; code: string; name: string; role_type: string; model_profile: string }>;
   const boss = emps.find((e) => e.code === 'EMP-001')!;
   assert.equal(boss.name, '赵明远');
-  const worker = emps.find((e) => e.code === 'EMP-013')!;
-  const researchWorker = emps.find((e) => e.code === 'EMP-008')!;
-  const reviewer = emps.find((e) => e.code === 'EMP-015')!;
+  const worker = emps.find((e) => e.code === 'EMP-008')!;
+  const productWorker = emps.find((e) => e.code === 'EMP-005')!;
+  const reviewer = emps.find((e) => e.code === 'EMP-011')!;
 
-  // 6.2 Handbook scoping: tech-scoped rule should NOT inject into research employee context
+  // 6.2 Handbook scoping: tech-scoped rule should NOT inject into product employee context
   await app.inject({
     method: 'POST',
     url: '/api/handbooks',
     headers: h(),
-    payload: { category: '打回沉淀', scopeTag: 'tech', title: '仅技术部可见测试规范', content: '仅用于测试部门作用域隔离。' }
+    payload: { category: '打回沉淀', scopeTag: 'tech', title: '仅研发部可见测试规范', content: '仅用于测试部门作用域隔离。' }
   });
   const techCtx = await app.inject({ method: 'GET', url: `/api/memory/dispatch-context/${worker.id}`, headers: h() });
-  const resCtx = await app.inject({ method: 'GET', url: `/api/memory/dispatch-context/${researchWorker.id}`, headers: h() });
-  assert.ok(techCtx.json().handbookEntries.some((x: { title: string }) => x.title === '仅技术部可见测试规范'));
-  assert.ok(!resCtx.json().handbookEntries.some((x: { title: string }) => x.title === '仅技术部可见测试规范'));
+  const prodCtx = await app.inject({ method: 'GET', url: `/api/memory/dispatch-context/${productWorker.id}`, headers: h() });
+  assert.ok(techCtx.json().handbookEntries.some((x: { title: string }) => x.title === '仅研发部可见测试规范'));
+  assert.ok(!prodCtx.json().handbookEntries.some((x: { title: string }) => x.title === '仅研发部可见测试规范'));
 
   // 6.3 Four sequential quality gates: short-circuit on Lint failure + block submit-review!
   const intake = await app.inject({
@@ -669,13 +691,13 @@ test('6. 中性预设名称、部门手册作用域隔离、四道质量闸门�
   const afterReplay = await poolRef.query(`SELECT runtime_task_ref FROM work_orders WHERE id = $1`, [woId]);
   assert.equal(afterReplay.rows[0].runtime_task_ref, ombRef);
 
-  // 6.5 Sync bots endpoint responds cleanly (18 AI employees, human boss excluded)
+  // 6.5 Sync bots endpoint responds cleanly (13 AI employees, human boss excluded)
   const syncRes = await app.inject({ method: 'POST', url: '/api/runtime/sync-bots', headers: h() });
   assert.equal(syncRes.statusCode, 200);
-  assert.equal(syncRes.json().totalSynced, 18);
+  assert.equal(syncRes.json().totalSynced, 13);
 });
 
-test('9. 项目管理域、工单项目归属与三维大楼 19 人全编制透视', async () => {
+test('9. 项目管理域、工单项目归属与三维大楼全编制透视', async () => {
   const listRes = await app.inject({ method: 'GET', url: '/api/projects', headers: h() });
   assert.equal(listRes.statusCode, 200);
   const seededProjects = listRes.json().projects as Array<{ id: string; code: string; name: string; member_ids: string[] }>;
@@ -720,14 +742,15 @@ test('9. 项目管理域、工单项目归属与三维大楼 19 人全编制透�
   assert.equal(wiRes.statusCode, 200);
   assert.ok(wiRes.json().items.some((i: { title: string }) => i.title === '采集节点心跳验证'));
 
-  // Building snapshot returns projects + all 19 active employees across 6 floors
+  // Building snapshot returns projects + all 14 active starter employees across 5 floors
   const snapRes = await app.inject({ method: 'GET', url: '/api/building/snapshot', headers: h() });
   assert.equal(snapRes.statusCode, 200);
   const snap = snapRes.json();
   assert.ok(Array.isArray(snap.projects) && snap.projects.length >= 5);
-  assert.equal(snap.summary.totalEmployees, 19);
+  assert.equal(snap.floors.length, 5);
+  assert.equal(snap.summary.totalEmployees, 14);
   const floorDeskSum = (snap.floors as Array<{ desks: unknown[] }>).reduce((acc, f) => acc + f.desks.length, 0);
-  assert.equal(floorDeskSum, 19);
+  assert.equal(floorDeskSum, 14);
 });
 
 test('10. 多公司楼层连续性、空间角色解耦、工位与会议楼层不变量校验', async () => {
@@ -789,13 +812,13 @@ test('10. 多公司楼层连续性、空间角色解耦、工位与会议楼层�
     headers: subHeaders
   });
 
-  // 10.3 Minimal company starts at 1F (never 6F), rejects floor skipping & duplicate floors, derives deskSlot from dept floor
+  // 10.3 Minimal company starts at 1F (never 5F/6F), rejects floor skipping & duplicate floors, derives deskSlot from dept floor
   const minSlug = `mini-co-${Date.now().toString().slice(-5)}`;
   const createdCo = await app.inject({
     method: 'POST',
     url: '/api/companies',
     headers: h(),
-    payload: { slug: minSlug, name: '单层精简试验公司', bootstrapPreset19: false }
+    payload: { slug: minSlug, name: '单层精简试验公司', bootstrapStarterOrg: false }
   });
   assert.equal(createdCo.statusCode, 201);
   const minCoId = createdCo.json().company.id as string;
@@ -907,12 +930,30 @@ test('10. 多公司楼层连续性、空间角色解耦、工位与会议楼层�
   assert.equal(clonedMin.json().employee.desk_slot, '2F-A2');
   assert.equal(clonedMin.json().employee.omb_group_label, '2F-算力运维部');
 
-  // Clean up ephemeral test company inside a controlled transaction
+  // 10.4 Starter internet company bootstrap creates 5 standard departments + 14 positions cleanly
+  const starterSlug = `starter-co-${Date.now().toString().slice(-5)}`;
+  const starterCo = await app.inject({
+    method: 'POST',
+    url: '/api/companies',
+    headers: h(),
+    payload: { slug: starterSlug, name: '标准互联网示例分公司', bootstrapStarterOrg: true }
+  });
+  assert.equal(starterCo.statusCode, 201);
+  const starterCoId = starterCo.json().company.id as string;
+  const starterDepts = (await app.inject({ method: 'GET', url: '/api/departments', headers: { 'x-company-id': starterCoId } })).json()
+    .departments as Array<{ code: string; name: string }>;
+  const starterEmps = (await app.inject({ method: 'GET', url: '/api/employees', headers: { 'x-company-id': starterCoId } })).json()
+    .employees as Array<{ code: string; title: string }>;
+  assert.equal(starterDepts.length, 5);
+  assert.equal(starterEmps.length, 14);
+  assert.ok(!JSON.stringify({ starterDepts, starterEmps }).includes('科研'));
+
+  // Clean up ephemeral test companies inside a controlled transaction
   const cleanupClient = await poolRef.connect();
   try {
     await cleanupClient.query('BEGIN');
     await cleanupClient.query(`SET LOCAL agenment.allow_restore = 'on'`);
-    await cleanupClient.query(`DELETE FROM companies WHERE id = $1`, [minCoId]);
+    await cleanupClient.query(`DELETE FROM companies WHERE id IN ($1, $2)`, [minCoId, starterCoId]);
     await cleanupClient.query('COMMIT');
   } finally {
     cleanupClient.release();

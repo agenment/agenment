@@ -45,11 +45,11 @@ export const HelpModal: React.FC<HelpModalProps> = ({
   const staleMinutes = Math.round(staleThresholdSec / 60);
   const sortedFloorsDesc = [...floors].sort((a, b) => b.floorNo - a.floorNo);
   const floorCount = sortedFloorsDesc.length;
-  const maxFloorNo = floorCount > 0 ? sortedFloorsDesc[0].floorNo : 6;
+  const maxFloorNo = floorCount > 0 ? sortedFloorsDesc[0].floorNo : 5;
   const floorListSummary =
     floorCount > 0
       ? sortedFloorsDesc.map((f) => `${f.floorNo}F ${f.departmentName}`).join('、')
-      : '决策层、交付与总控中心、科研部、技术部、职能部与大堂';
+      : '总经办、产品设计部、研发部、质量保障部与运营与职能部';
 
   const SECTIONS: Array<{ id: HelpSection; label: string; icon: React.ReactNode }> = [
     { id: 'guide', label: '快速上手', icon: <Compass className="w-3.5 h-3.5" /> },
@@ -162,7 +162,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({
                   为什么首页只展示三维大楼
                 </div>
                 <p className="text-stone-600">
-                  大楼是当前公司运行状态的实时全貌：当前共 {floorCount || 6} 层，分别为 {floorListSummary}。不用在一堆表格里翻找，抬头就能看到谁在干活、谁卡住喊人、谁在等你拍板；需要派单时直接点人即可。
+                  大楼是当前公司运行状态的实时全貌：当前共 {floorCount || 5} 层，分别为 {floorListSummary}。不用在一堆表格里翻找，抬头就能看到谁在干活、谁卡住喊人、谁在等你拍板；需要派单时直接点人即可。
                 </p>
               </div>
 
@@ -259,7 +259,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({
                   如何同时管理多家虚拟公司
                 </div>
                 <p className="text-stone-600">
-                  点击顶部菜单栏左侧的公司下拉框可随时切换公司，点击旁边的「+」可一键成立新公司并预置 19 岗位。不同公司的编制、工单、手册与审计账本完全隔离。
+                  点击顶部菜单栏左侧的公司下拉框可随时切换公司，点击旁边的「+」可新建公司，支持按标准互联网公司模板初始化或单部门起步按需扩编。不同公司的编制、工单、手册与审计账本完全隔离。
                 </p>
               </div>
               <div className="rounded-xl border border-stone-200/80 p-3.5 space-y-1">

@@ -264,7 +264,7 @@ export async function registerLedgerAndBuildingRoutes(app: FastifyInstance): Pro
         }));
       const spaceRole = resolveFloorSpaceRole(String(d.code), String(d.name));
       const floorOrders =
-        spaceRole === 'executive' || spaceRole === 'delivery'
+        spaceRole === 'executive' || spaceRole === 'qa'
           ? allCompanyOrders.rows
           : allCompanyOrders.rows.filter(
               (w) =>

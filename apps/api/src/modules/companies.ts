@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
-  PRESET_19_POSITIONS,
-  PRESET_DEPARTMENTS,
+  STARTER_DEPARTMENTS,
+  STARTER_POSITIONS,
   formatDepartmentGroupLabel
 } from '@agenment/shared';
 import { pool, withTx } from '../db/pool.js';
@@ -31,9 +31,11 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
       runtimeAdapter: z.enum(['openmausbot', 'openma']).optional().default('openmausbot'),
       workstationProvider: z.enum(['pve', 'docker', 'local-sandbox']).optional().default('pve'),
       egressStrictMode: z.boolean().optional().default(false),
-      bootstrapPreset19: z.boolean().optional().default(false)
+      bootstrapStarterOrg: z.boolean().optional(),
+      bootstrapPreset19: z.boolean().optional()
     });
     const body = schema.parse(req.body);
+    const shouldBootstrapStarterOrg = body.bootstrapStarterOrg ?? body.bootstrapPreset19 ?? false;
 
     const created = await withTx(async (client) => {
       const cRes = await client.query(
@@ -54,10 +56,10 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
         [company.id]
       );
 
-      if (body.bootstrapPreset19) {
+      if (shouldBootstrapStarterOrg) {
         const deptMap = new Map<string, string>();
-        const deptMetaByCode = new Map(PRESET_DEPARTMENTS.map((d) => [d.code, d]));
-        for (const d of PRESET_DEPARTMENTS) {
+        const deptMetaByCode = new Map(STARTER_DEPARTMENTS.map((d) => [d.code, d]));
+        for (const d of STARTER_DEPARTMENTS) {
           const dr = await client.query(
             `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
             [company.id, d.code, d.name, d.floorNo, d.sortOrder]
@@ -65,8 +67,8 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
           deptMap.set(d.code, dr.rows[0].id);
         }
         const empMap = new Map<string, string>();
-        for (const p of PRESET_19_POSITIONS) {
-          const dMeta = deptMetaByCode.get(p.departmentCode as (typeof PRESET_DEPARTMENTS)[number]['code'])!;
+        for (const p of STARTER_POSITIONS) {
+          const dMeta = deptMetaByCode.get(p.departmentCode as (typeof STARTER_DEPARTMENTS)[number]['code'])!;
           const er = await client.query(
             `INSERT INTO employees (company_id, department_id, code, name, title, role_type, is_human, model_profile, fallback_models, allowed_tools, allowed_doc_scopes, monthly_budget_usd, sensitive_isolated, desk_slot, system_prompt, omb_group_label)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16) RETURNING id`,
@@ -79,13 +81,13 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
           );
           empMap.set(p.code, er.rows[0].id);
         }
-        for (const p of PRESET_19_POSITIONS) {
+        for (const p of STARTER_POSITIONS) {
           if (p.managerCode) {
             await client.query(`UPDATE employees SET manager_id = $1 WHERE id = $2`, [empMap.get(p.managerCode)!, empMap.get(p.code)!]);
           }
         }
-        // Emit initial online heartbeats so newly provisioned 19-position companies start online
-        for (const p of PRESET_19_POSITIONS) {
+        // Emit initial online heartbeats so newly provisioned starter-org companies start online
+        for (const p of STARTER_POSITIONS) {
           const empId = empMap.get(p.code)!;
           await appendLedgerEvent({
             companyId: company.id,
@@ -98,7 +100,7 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
         }
       } else {
         await client.query(
-          `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1, 'executive', '决策层', 1, 1)`,
+          `INSERT INTO departments (company_id, code, name, floor_no, sort_order) VALUES ($1, 'executive', '总经办', 1, 1)`,
           [company.id]
         );
       }
@@ -108,7 +110,7 @@ export async function registerCompanyRoutes(app: FastifyInstance): Promise<void>
         eventType: 'company.created',
         entityType: 'company',
         entityId: company.id,
-        payload: { slug: company.slug, name: company.name, bootstrapPreset19: body.bootstrapPreset19 }
+        payload: { slug: company.slug, name: company.name, bootstrapStarterOrg: shouldBootstrapStarterOrg }
       }, client);
 
       return company;

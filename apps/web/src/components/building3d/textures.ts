@@ -371,7 +371,7 @@ export function createRooftopSignTexture(
   return configureTexture(canvas);
 }
 
-/** Crisp left-front floor architectural neon plaque showing headcount (sum = 19!) */
+/** Crisp left-front floor architectural neon plaque showing live headcount */
 export function createFloorPlaqueTexture(
   floorNo: number,
   departmentName: string,

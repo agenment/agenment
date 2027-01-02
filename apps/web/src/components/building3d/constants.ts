@@ -3,10 +3,11 @@ export type CameraProjectionMode = 'isometric' | 'perspective';
 
 export type FloorSpaceRole =
   | 'executive'
-  | 'delivery'
-  | 'research'
+  | 'product'
   | 'tech'
+  | 'qa'
   | 'ops'
+  | 'operations'
   | 'admin'
   | 'lobby'
   | 'general';
@@ -54,15 +55,18 @@ const CODE_TO_SPACE_ROLE: Record<string, FloorSpaceRole> = {
   exec: 'executive',
   board: 'executive',
   hq: 'executive',
-  delivery: 'delivery',
-  qa: 'delivery',
-  quality: 'delivery',
-  pmo: 'delivery',
-  control: 'delivery',
-  research: 'research',
-  lab: 'research',
-  science: 'research',
-  ai: 'research',
+  product: 'product',
+  design: 'product',
+  ux: 'product',
+  ui: 'product',
+  data: 'product',
+  analytics: 'product',
+  qa: 'qa',
+  quality: 'qa',
+  test: 'qa',
+  delivery: 'qa',
+  pmo: 'qa',
+  control: 'qa',
   tech: 'tech',
   engineering: 'tech',
   dev: 'tech',
@@ -71,11 +75,14 @@ const CODE_TO_SPACE_ROLE: Record<string, FloorSpaceRole> = {
   infra: 'ops',
   sre: 'ops',
   compute: 'ops',
+  operations: 'operations',
+  growth: 'operations',
+  marketing: 'operations',
+  support: 'operations',
   admin: 'admin',
   finance: 'admin',
   hr: 'admin',
   legal: 'admin',
-  operations: 'admin',
   lobby: 'lobby',
   reception: 'lobby',
   frontdesk: 'lobby'
@@ -89,11 +96,12 @@ export function resolveFloorSpaceRole(
   if (CODE_TO_SPACE_ROLE[code]) return CODE_TO_SPACE_ROLE[code];
 
   const name = departmentName.trim();
-  if (/决策|总裁|董事|高管|管理层/.test(name)) return 'executive';
-  if (/交付|品控|质量|总控|验收/.test(name)) return 'delivery';
-  if (/科研|研究|算法|实验/.test(name)) return 'research';
+  if (/总经办|决策|总裁|董事|高管|管理层/.test(name)) return 'executive';
+  if (/产品|设计|交互|视觉|数据|分析|增长/.test(name)) return 'product';
+  if (/质量|测试|验收|交付|品控|审计|风控/.test(name)) return 'qa';
   if (/运维|算力|机房|基础设施|网管/.test(name)) return 'ops';
-  if (/技术|研发|工程|开发|产品/.test(name)) return 'tech';
+  if (/研发|技术|工程|开发/.test(name)) return 'tech';
+  if (/运营|市场|渠道|客户/.test(name)) return 'operations';
   if (/职能|行政|财务|人事|法务|综合/.test(name)) return 'admin';
   if (/大堂|前台|迎宾|接待/.test(name)) return 'lobby';
   return 'general';
@@ -117,8 +125,8 @@ export function resolveMeetingFloor<T extends FloorDescriptor>(
   }
   if (scope === 'workorder') {
     return (
-      sortedAsc.find((f) => roleOf(f) === 'delivery') ??
-      sortedAsc.find((f) => roleOf(f) === 'ops' || roleOf(f) === 'tech' || roleOf(f) === 'research') ??
+      sortedAsc.find((f) => roleOf(f) === 'qa') ??
+      sortedAsc.find((f) => roleOf(f) === 'tech' || roleOf(f) === 'product' || roleOf(f) === 'ops') ??
       sortedAsc[sortedAsc.length - 1]
     );
   }
@@ -127,7 +135,7 @@ export function resolveMeetingFloor<T extends FloorDescriptor>(
     if (exact) return exact;
   }
   return (
-    sortedAsc.find((f) => roleOf(f) === 'tech' || roleOf(f) === 'ops') ??
+    sortedAsc.find((f) => roleOf(f) === 'tech' || roleOf(f) === 'product' || roleOf(f) === 'ops') ??
     sortedAsc.find((f) => roleOf(f) !== 'lobby') ??
     sortedAsc[0]
   );
@@ -143,25 +151,12 @@ export const SPACE_ROLE_THEMES: Record<FloorSpaceRole, SpaceRoleTheme> = {
     rugHex: '#b37a4c',
     wallHex: '#594534',
     accentLightHex: 0xffcf87,
-    subtitle: '总调度与决策',
-    buildWallBoardTitle: (floorNo) => `${floorNo}F 决策驾驶舱 · 项目总览`,
-    wallBoardLines: ['全公司项目进度与战略路由', '对外动作批准线 · 总监终审', '实时算力与项目成本总览']
+    subtitle: '经营决策与项目统筹',
+    buildWallBoardTitle: (floorNo) => `${floorNo}F 总经办驾驶舱 · 项目总览`,
+    wallBoardLines: ['全公司项目进度与战略路由', '对外动作批准线 · 总经理终审', '实时算力与项目成本总览']
   },
-  delivery: {
-    spaceRole: 'delivery',
-    fasciaColor: 0xb05cff,
-    fasciaHex: '#b05cff',
-    floorType: 'wood',
-    floorBaseHex: '#8d6647',
-    rugHex: '#c7a4e8',
-    wallHex: '#433b56',
-    accentLightHex: 0xffe0b2,
-    subtitle: '交付品控与休闲',
-    buildWallBoardTitle: () => '四道质量闸门与项目验收',
-    wallBoardLines: ['单元测试 → Lint → 类型检查', 'Diff 异岗审查 · 只查不改', '项目交付物库与工作流试跑']
-  },
-  research: {
-    spaceRole: 'research',
+  product: {
+    spaceRole: 'product',
     fasciaColor: 0x10e898,
     fasciaHex: '#10e898',
     floorType: 'wood',
@@ -169,9 +164,22 @@ export const SPACE_ROLE_THEMES: Record<FloorSpaceRole, SpaceRoleTheme> = {
     rugHex: '#287a60',
     wallHex: '#334d47',
     accentLightHex: 0xd8fff0,
-    subtitle: '科研与实验验证',
-    buildWallBoardTitle: () => '科研实验与模型评测看板',
-    wallBoardLines: ['多尺度算法模型基准验证', '同场实测 · 数据溯源归档', '科研论文与实验证据库']
+    subtitle: '产品规划与体验设计',
+    buildWallBoardTitle: () => '产品路线与体验设计看板',
+    wallBoardLines: ['需求规划与原型评审', '核心指标监控 · 漏斗分析', '跨端交互规范与用户洞察']
+  },
+  qa: {
+    spaceRole: 'qa',
+    fasciaColor: 0xb05cff,
+    fasciaHex: '#b05cff',
+    floorType: 'wood',
+    floorBaseHex: '#8d6647',
+    rugHex: '#c7a4e8',
+    wallHex: '#433b56',
+    accentLightHex: 0xffe0b2,
+    subtitle: '测试验收与安全审计',
+    buildWallBoardTitle: () => '四道质量闸门与测试验收',
+    wallBoardLines: ['单元测试 → Lint → 类型检查', '异岗代码审查 · 只查不改', '安全合规把关与交付物入库']
   },
   tech: {
     spaceRole: 'tech',
@@ -182,9 +190,9 @@ export const SPACE_ROLE_THEMES: Record<FloorSpaceRole, SpaceRoleTheme> = {
     rugHex: '#63324b',
     wallHex: '#3c3040',
     accentLightHex: 0xffdcb8,
-    subtitle: '研发与算力工程',
+    subtitle: '架构研发与基础设施',
     buildWallBoardTitle: () => '研发工程与项目协同看板',
-    wallBoardLines: ['多项目并行研发 · 架构评审', '代码资源锁 · 冲突检测', '算力容器调度 · 异岗代码复核']
+    wallBoardLines: ['多项目并行研发 · 架构评审', '代码资源锁 · 冲突检测', '容器编排运维 · 异岗代码复核']
   },
   ops: {
     spaceRole: 'ops',
@@ -199,6 +207,19 @@ export const SPACE_ROLE_THEMES: Record<FloorSpaceRole, SpaceRoleTheme> = {
     buildWallBoardTitle: (floorNo) => `${floorNo}F 算力运维与基础设施看板`,
     wallBoardLines: ['算力节点巡检 · 虚拟化调度', '容器资源隔离 · 安全边界审计', '集群健康监控 · 故障快速恢复']
   },
+  operations: {
+    spaceRole: 'operations',
+    fasciaColor: 0x14e8d8,
+    fasciaHex: '#14e8d8',
+    floorType: 'wood',
+    floorBaseHex: '#8a745b',
+    rugHex: '#2f588a',
+    wallHex: '#303f54',
+    accentLightHex: 0xdbeeff,
+    subtitle: '运营增长与综合职能',
+    buildWallBoardTitle: () => '运营周报、成本账与渠道对接',
+    wallBoardLines: ['按项目/员工计量实采花费', '飞书日常接活 · 对外批准线', '例行周报排班与知识手册维护']
+  },
   admin: {
     spaceRole: 'admin',
     fasciaColor: 0x22b8ff,
@@ -208,7 +229,7 @@ export const SPACE_ROLE_THEMES: Record<FloorSpaceRole, SpaceRoleTheme> = {
     rugHex: '#2f588a',
     wallHex: '#303f54',
     accentLightHex: 0xdbeeff,
-    subtitle: '行政财务与手册',
+    subtitle: '行政财务与综合支持',
     buildWallBoardTitle: () => '项目成本账与公司手册',
     wallBoardLines: ['按项目/员工计量实采花费', '部门打回教训自动沉淀', '全员共享规范与排班冲突']
   },
@@ -221,9 +242,9 @@ export const SPACE_ROLE_THEMES: Record<FloorSpaceRole, SpaceRoleTheme> = {
     rugHex: '#a61e34',
     wallHex: '#36444b',
     accentLightHex: 0xffe9c7,
-    subtitle: '迎宾与飞书联络',
+    subtitle: '迎宾与对外联络',
     buildWallBoardTitle: (_floorNo, _departmentName, companyName) =>
-      `${companyName ? companyName.slice(0, 8) : '虚拟公司'} · 迎宾大堂`,
+      `${companyName ? companyName.slice(0, 8) : '虚拟公司'} · 迎宾接待`,
     wallBoardLines: ['飞书日常入口 · 语音接活派单', '项目进度速览 · 验收标准锁死']
   },
   general: {
@@ -444,7 +465,7 @@ export interface CharacterPersona {
   hairStyle: 'executive' | 'curly' | 'long_wave' | 'ponytail' | 'bob' | 'short_part' | 'taper';
   facialHair: 'director_beard' | 'goatee' | 'none';
   glasses: 'gold' | 'dark' | 'tortoise' | 'none';
-  outfitStyle: 'exec_suit' | 'blazer' | 'lab_coat' | 'tech_hoodie' | 'smart_shirt' | 'reception_blazer';
+  outfitStyle: 'exec_suit' | 'blazer' | 'design_jacket' | 'tech_hoodie' | 'smart_shirt' | 'reception_blazer';
   primaryColor: number;
   innerColor: number;
   accentColor: number;
@@ -455,7 +476,7 @@ export interface CharacterPersona {
 }
 
 export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
-  // 6F 决策层 (3)
+  // 5F 总经办 (2)
   'EMP-001': {
     gender: 'male',
     skinHex: '#f1c29b',
@@ -490,60 +511,8 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     chairColor: 0x272e3d,
     lipHex: '#cc8a73'
   },
+  // 4F 产品设计部 (3) — Modern studio jackets & creative casual styling
   'EMP-003': {
-    gender: 'female',
-    skinHex: '#f6ceb0',
-    skinColor: 0xf6ceb0,
-    hairHex: '#241812',
-    hairColor: 0x241812,
-    hairStyle: 'ponytail',
-    facialHair: 'none',
-    glasses: 'none',
-    outfitStyle: 'blazer',
-    primaryColor: 0x4338ca,
-    innerColor: 0xfefce8,
-    accentColor: 0xfbbf24,
-    pantsColor: 0x1e1b4b,
-    chairColor: 0x252b3b,
-    lipHex: '#e06c7a'
-  },
-  // 5F 交付与总控中心 (2)
-  'EMP-004': {
-    gender: 'female',
-    skinHex: '#f5cab0',
-    skinColor: 0xf5cab0,
-    hairHex: '#3b2416',
-    hairColor: 0x3b2416,
-    hairStyle: 'bob',
-    facialHair: 'none',
-    glasses: 'none',
-    outfitStyle: 'blazer',
-    primaryColor: 0x7c3aed,
-    innerColor: 0xffffff,
-    accentColor: 0xf472b6,
-    pantsColor: 0x1f2438,
-    chairColor: 0x2c2940,
-    lipHex: '#e26f82'
-  },
-  'EMP-005': {
-    gender: 'male',
-    skinHex: '#efc09a',
-    skinColor: 0xefc09a,
-    hairHex: '#1c1917',
-    hairColor: 0x1c1917,
-    hairStyle: 'taper',
-    facialHair: 'none',
-    glasses: 'dark',
-    outfitStyle: 'smart_shirt',
-    primaryColor: 0x2563eb,
-    innerColor: 0xf8fafc,
-    accentColor: 0x1e3a8a,
-    pantsColor: 0x1e293b,
-    chairColor: 0x242c3b,
-    lipHex: '#c88670'
-  },
-  // 4F 科研部 (4) — Signature crisp white lab coats + colored inner tops + red ID lanyards
-  'EMP-006': {
     gender: 'male',
     skinHex: '#f2c59f',
     skinColor: 0xf2c59f,
@@ -552,15 +521,15 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     hairStyle: 'short_part',
     facialHair: 'none',
     glasses: 'tortoise',
-    outfitStyle: 'lab_coat',
-    primaryColor: 0xf1f5f9,
-    innerColor: 0x059669,
-    accentColor: 0xf43f5e,
+    outfitStyle: 'design_jacket',
+    primaryColor: 0x0f766e,
+    innerColor: 0xf8fafc,
+    accentColor: 0x34d399,
     pantsColor: 0x1e293b,
     chairColor: 0x233036,
     lipHex: '#c7856e'
   },
-  'EMP-007': {
+  'EMP-004': {
     gender: 'female',
     skinHex: '#f6ceb2',
     skinColor: 0xf6ceb2,
@@ -569,15 +538,15 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     hairStyle: 'long_wave',
     facialHair: 'none',
     glasses: 'dark',
-    outfitStyle: 'lab_coat',
-    primaryColor: 0xf8fafc,
-    innerColor: 0xe11d48,
-    accentColor: 0x0ea5e9,
+    outfitStyle: 'design_jacket',
+    primaryColor: 0xbe123c,
+    innerColor: 0xfff1f2,
+    accentColor: 0xfbbf24,
     pantsColor: 0x273042,
     chairColor: 0x26323a,
     lipHex: '#e36478'
   },
-  'EMP-008': {
+  'EMP-005': {
     gender: 'male',
     skinHex: '#ebb891',
     skinColor: 0xebb891,
@@ -586,33 +555,16 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     hairStyle: 'curly',
     facialHair: 'goatee',
     glasses: 'none',
-    outfitStyle: 'lab_coat',
-    primaryColor: 0xf1f5f9,
-    innerColor: 0x0891b2,
-    accentColor: 0xf43f5e,
+    outfitStyle: 'design_jacket',
+    primaryColor: 0x0369a1,
+    innerColor: 0xf0f9ff,
+    accentColor: 0x38bdf8,
     pantsColor: 0x1e293b,
     chairColor: 0x222d36,
     lipHex: '#c37f69'
   },
-  'EMP-009': {
-    gender: 'male',
-    skinHex: '#f3c6a0',
-    skinColor: 0xf3c6a0,
-    hairHex: '#261e1a',
-    hairColor: 0x261e1a,
-    hairStyle: 'taper',
-    facialHair: 'none',
-    glasses: 'dark',
-    outfitStyle: 'lab_coat',
-    primaryColor: 0xf1f5f9,
-    innerColor: 0x4f46e5,
-    accentColor: 0xf43f5e,
-    pantsColor: 0x1e293b,
-    chairColor: 0x242e38,
-    lipHex: '#c98772'
-  },
-  // 3F 技术部 (6) — Tech hoodies with glowing </> emblems & modern studio jackets
-  'EMP-010': {
+  // 3F 研发部 (4) — Tech hoodies & engineering studio jackets
+  'EMP-006': {
     gender: 'male',
     skinHex: '#f2c49e',
     skinColor: 0xf2c49e,
@@ -629,24 +581,7 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     chairColor: 0x292536,
     lipHex: '#c9866f'
   },
-  'EMP-011': {
-    gender: 'male',
-    skinHex: '#eab78f',
-    skinColor: 0xeab78f,
-    hairHex: '#171412',
-    hairColor: 0x171412,
-    hairStyle: 'curly',
-    facialHair: 'goatee',
-    glasses: 'none',
-    outfitStyle: 'tech_hoodie',
-    primaryColor: 0x241b3d,
-    innerColor: 0x312e81,
-    accentColor: 0xc084fc,
-    pantsColor: 0x171923,
-    chairColor: 0x27233a,
-    lipHex: '#bf7c66'
-  },
-  'EMP-012': {
+  'EMP-007': {
     gender: 'female',
     skinHex: '#f7cfb4',
     skinColor: 0xf7cfb4,
@@ -663,7 +598,7 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     chairColor: 0x302336,
     lipHex: '#e56d84'
   },
-  'EMP-013': {
+  'EMP-008': {
     gender: 'male',
     skinHex: '#f1c29b',
     skinColor: 0xf1c29b,
@@ -680,7 +615,7 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     chairColor: 0x222d36,
     lipHex: '#c6836e'
   },
-  'EMP-014': {
+  'EMP-009': {
     gender: 'male',
     skinHex: '#eebc95',
     skinColor: 0xeebc95,
@@ -697,25 +632,43 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     chairColor: 0x242c3b,
     lipHex: '#c6836c'
   },
-  'EMP-015': {
+  // 2F 质量保障部 (2)
+  'EMP-010': {
+    gender: 'male',
+    skinHex: '#efc09a',
+    skinColor: 0xefc09a,
+    hairHex: '#1c1917',
+    hairColor: 0x1c1917,
+    hairStyle: 'taper',
+    facialHair: 'none',
+    glasses: 'dark',
+    outfitStyle: 'smart_shirt',
+    primaryColor: 0x2563eb,
+    innerColor: 0xf8fafc,
+    accentColor: 0x1e3a8a,
+    pantsColor: 0x1e293b,
+    chairColor: 0x242c3b,
+    lipHex: '#c88670'
+  },
+  'EMP-011': {
     gender: 'female',
-    skinHex: '#f5ccb0',
-    skinColor: 0xf5ccb0,
-    hairHex: '#281b15',
-    hairColor: 0x281b15,
+    skinHex: '#f6ceb0',
+    skinColor: 0xf6ceb0,
+    hairHex: '#241812',
+    hairColor: 0x241812,
     hairStyle: 'ponytail',
     facialHair: 'none',
-    glasses: 'tortoise',
+    glasses: 'none',
     outfitStyle: 'blazer',
-    primaryColor: 0x9f1239,
-    innerColor: 0xf8fafc,
-    accentColor: 0xfda4af,
-    pantsColor: 0x1e2432,
-    chairColor: 0x2f2534,
-    lipHex: '#e1687d'
+    primaryColor: 0x4338ca,
+    innerColor: 0xfefce8,
+    accentColor: 0xfbbf24,
+    pantsColor: 0x1e1b4b,
+    chairColor: 0x252b3b,
+    lipHex: '#e06c7a'
   },
-  // 2F 职能部 (3)
-  'EMP-016': {
+  // 1F 运营与职能部 (3)
+  'EMP-012': {
     gender: 'female',
     skinHex: '#f6ceb2',
     skinColor: 0xf6ceb2,
@@ -732,7 +685,7 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     chairColor: 0x232d3d,
     lipHex: '#e46d82'
   },
-  'EMP-017': {
+  'EMP-013': {
     gender: 'male',
     skinHex: '#f3c6a2',
     skinColor: 0xf3c6a2,
@@ -749,25 +702,7 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     chairColor: 0x252d3c,
     lipHex: '#c88670'
   },
-  'EMP-018': {
-    gender: 'female',
-    skinHex: '#f5cab0',
-    skinColor: 0xf5cab0,
-    hairHex: '#3a2216',
-    hairColor: 0x3a2216,
-    hairStyle: 'bob',
-    facialHair: 'none',
-    glasses: 'tortoise',
-    outfitStyle: 'blazer',
-    primaryColor: 0x0d9488,
-    innerColor: 0xfefce8,
-    accentColor: 0x5eead4,
-    pantsColor: 0x1e293b,
-    chairColor: 0x233138,
-    lipHex: '#e06c7e'
-  },
-  // 1F 大堂 (1) — Standing warm magenta reception blazer
-  'EMP-019': {
+  'EMP-014': {
     gender: 'female',
     skinHex: '#f7cfb5',
     skinColor: 0xf7cfb5,
@@ -782,8 +717,7 @@ export const PERSONA_BY_CODE: Record<string, CharacterPersona> = {
     accentColor: 0xfde047,
     pantsColor: 0x1e293b,
     chairColor: 0x2e2336,
-    lipHex: '#e65579',
-    standingDefault: true
+    lipHex: '#e65579'
   }
 };
 
