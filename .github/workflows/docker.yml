@@ -134,7 +134,7 @@ jobs:
           COMPANY_ID=$(curl -sf http://127.0.0.1:5179/api/companies | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); const c = d.companies.find((x) => x.slug === 'demo-hq'); if (!c) process.exit(1); console.log(c.id);")
           EMP_COUNT=$(curl -sf -H "x-company-id: ${COMPANY_ID}" http://127.0.0.1:5179/api/employees | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.employees.length);")
           echo "Verified containerized stack: company=${COMPANY_ID}, employees=${EMP_COUNT}"
-          test "${EMP_COUNT}" -ge 19
+          test "${EMP_COUNT}" -ge 10
 
           # Verify image hygiene: no bundled backup snapshots or native addons in API runtime
           docker exec agenment-ci-api sh -c 'test ! -d /app/apps/api/backups && test -z "$(find /app -name "*.node" -print -quit)"'

@@ -125,7 +125,7 @@ test('B1. 鉴权加固：非法公司头、伪造/跨司身份头与生产令牌
 test('B2. 多租户跨公司破坏链全部阻断（删员工、改配置、冻工单、密钥授权、工作流版本、分租户备份）', async () => {
   const hqEmps = (await app.inject({ method: 'GET', url: '/api/employees', headers: hq() })).json().employees;
   const subEmps = (await app.inject({ method: 'GET', url: '/api/employees', headers: sub() })).json().employees;
-  const hqEmp011 = hqEmps.find((e: { code: string }) => e.code === 'EMP-011');
+  const hqEmp006 = hqEmps.find((e: { code: string }) => e.code === 'EMP-006');
   const subOps = subEmps.find((e: { code: string }) => e.code === 'SUB-002');
 
   // Count HQ active secret grants before cross-company DELETE attempt
@@ -133,18 +133,18 @@ test('B2. 多租户跨公司破坏链全部阻断（删员工、改配置、冻�
     `SELECT count(*)::int AS c FROM secret_grants g
      JOIN secrets s ON s.id = g.secret_id
      WHERE s.company_id = $1 AND g.employee_id = $2 AND g.revoked_at IS NULL`,
-    [hqId, hqEmp011.id]
+    [hqId, hqEmp006.id]
   );
   const grantsBefore = Number(grantsBeforeRes.rows[0].c);
 
-  // Subsidiary boss tries to delete HQ EMP-011 -> 404 AND zero grants revoked!
-  const crossDel = await app.inject({ method: 'DELETE', url: `/api/employees/${hqEmp011.id}`, headers: sub() });
+  // Subsidiary boss tries to delete HQ EMP-006 -> 404 AND zero grants revoked!
+  const crossDel = await app.inject({ method: 'DELETE', url: `/api/employees/${hqEmp006.id}`, headers: sub() });
   assert.equal(crossDel.statusCode, 404);
   const grantsAfterRes = await poolRef.query(
     `SELECT count(*)::int AS c FROM secret_grants g
      JOIN secrets s ON s.id = g.secret_id
      WHERE s.company_id = $1 AND g.employee_id = $2 AND g.revoked_at IS NULL`,
-    [hqId, hqEmp011.id]
+    [hqId, hqEmp006.id]
   );
   assert.equal(Number(grantsAfterRes.rows[0].c), grantsBefore);
 
@@ -226,8 +226,8 @@ test('B2. 多租户跨公司破坏链全部阻断（删员工、改配置、冻�
 
 test('B3. 飞书回调鉴权、终态锁死、双待批防提前解锁与超时过期扫描', async () => {
   const hqEmps = (await app.inject({ method: 'GET', url: '/api/employees', headers: hq() })).json().employees;
-  const worker = hqEmps.find((e: { code: string }) => e.code === 'EMP-013');
-  const reviewer = hqEmps.find((e: { code: string }) => e.code === 'EMP-005');
+  const worker = hqEmps.find((e: { code: string }) => e.code === 'EMP-008');
+  const reviewer = hqEmps.find((e: { code: string }) => e.code === 'EMP-010');
 
   // Create & dispatch a dedicated work order for multi-approval + Feishu test
   const wo = (await app.inject({
@@ -341,9 +341,9 @@ test('B3. 飞书回调鉴权、终态锁死、双待批防提前解锁与超时�
 
 test('B4. 质量闸门防绕过、异岗强校验、终态防倒退与看板同步', async () => {
   const hqEmps = (await app.inject({ method: 'GET', url: '/api/employees', headers: hq() })).json().employees;
-  const worker13 = hqEmps.find((e: { code: string }) => e.code === 'EMP-013');
-  const worker12 = hqEmps.find((e: { code: string }) => e.code === 'EMP-012');
-  const reviewer05 = hqEmps.find((e: { code: string }) => e.code === 'EMP-005');
+  const worker13 = hqEmps.find((e: { code: string }) => e.code === 'EMP-008');
+  const worker12 = hqEmps.find((e: { code: string }) => e.code === 'EMP-007');
+  const reviewer05 = hqEmps.find((e: { code: string }) => e.code === 'EMP-010');
 
   const wo = (await app.inject({
     method: 'POST',
@@ -472,7 +472,7 @@ test('B4. 质量闸门防绕过、异岗强校验、终态防倒退与看板同�
 test('B5. 工作流条件分支与审批后续跑、真人禁走 AI 计费、资源回收、并发编号与统一口径', async () => {
   const hqEmps = (await app.inject({ method: 'GET', url: '/api/employees', headers: hq() })).json().employees;
   const hqBoss = hqEmps.find((e: { code: string }) => e.code === 'EMP-001');
-  const reviewer05 = hqEmps.find((e: { code: string }) => e.code === 'EMP-005');
+  const reviewer05 = hqEmps.find((e: { code: string }) => e.code === 'EMP-010');
 
   // 1. Weekly Report workflow: condition false skips approval; condition true resumes n_end after boss approval!
   const wfs = (await app.inject({ method: 'GET', url: '/api/workflows', headers: hq() })).json().workflows;

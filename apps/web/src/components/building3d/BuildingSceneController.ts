@@ -70,7 +70,7 @@ function shortModelBadge(modelProfile?: string): string {
     'codex/gpt-6-luna': 'GPT-6',
     'zhipu/glm-5.4': 'GLM-5.4',
     'minimax-cn/DeepSeek-Flash': 'DS-Flash',
-    'human/director': '总监'
+    'human/director': '总经理'
   };
   return map[modelProfile] || (modelProfile.includes('/') ? modelProfile.split('/').pop() || modelProfile : modelProfile);
 }
@@ -407,9 +407,9 @@ export class BuildingSceneController {
     const role = this.getFloorSpaceRole(floorNo);
     if (role === 'tech' || role === 'ops') return -0.25; // open center corridor between back & front rows
     if (role === 'executive') return 0.55; // aisle between rear executive desks & front conference table
-    if (role === 'delivery') return 1.85; // open front aisle clear of left desks & right pipeline
+    if (role === 'qa') return 1.85; // open front aisle clear of left desks & right pipeline
     if (role === 'lobby') return 2.25; // front lobby hall
-    return 1.55; // generous open front walkway on research / admin / general floors
+    return 1.55; // generous open front walkway on product / operations / admin / general floors
   }
 
   private getMeetingZone(floorNo: number): {
@@ -422,7 +422,7 @@ export class BuildingSceneController {
     if (role === 'executive') {
       return { centerX: 0, centerZ: 2.15, radiusX: 2.55, radiusZ: 1.45 };
     }
-    if (role === 'delivery') {
+    if (role === 'qa') {
       return { centerX: -1.4, centerZ: 1.85, radiusX: 2.1, radiusZ: 1.3 };
     }
     if (role === 'tech' || role === 'ops') {
@@ -986,7 +986,7 @@ export class BuildingSceneController {
             accentHex: '#fbbf24'
           });
         }
-      } else if (spaceRole === 'delivery') {
+      } else if (spaceRole === 'qa') {
         this.chatSchedule.push({
           visitorId: active[0].employeeId,
           hostId: active[1].employeeId,
@@ -996,14 +996,14 @@ export class BuildingSceneController {
           hostLine: '单元测试与 Diff 复核队列已排满',
           accentHex: '#a855f7'
         });
-      } else if (spaceRole === 'research' && active.length >= 2) {
+      } else if (spaceRole === 'product' && active.length >= 2) {
         this.chatSchedule.push({
           visitorId: active[1].employeeId,
           hostId: active[0].employeeId,
           visitorFloorNo: floor.floorNo,
           hostFloorNo: floor.floorNo,
-          visitorLine: '刚整理完算法基准最新实测对比',
-          hostLine: '好，标明官方与实测双栏进交付库',
+          visitorLine: '刚更新完新版交互原型与核心指标漏斗',
+          hostLine: '好，锁定验收标准后同步给研发排期',
           accentHex: '#10e898'
         });
       } else if ((spaceRole === 'tech' || spaceRole === 'ops') && active.length >= 2) {
@@ -1020,7 +1020,7 @@ export class BuildingSceneController {
           hostLine: '继续推进，提审前跑通四道质量闸门',
           accentHex: prjHex
         });
-      } else if (spaceRole === 'admin') {
+      } else if (spaceRole === 'operations' || spaceRole === 'admin') {
         this.chatSchedule.push({
           visitorId: active[1].employeeId,
           hostId: active[0].employeeId,
@@ -1488,7 +1488,7 @@ export class BuildingSceneController {
       }
     }
 
-    // Living motion on signature props across any floor role (delivery 4-gate ticket, executive hologram & companion robot)
+    // Living motion on signature props across any floor role (QA 4-gate ticket, executive hologram & companion robot)
     for (const ticket of this.gateTicketMeshes) {
       const p = (elapsedSec * 0.2) % 1;
       ticket.position.x = -2.1 + p * 4.2;
@@ -1713,7 +1713,7 @@ export class BuildingSceneController {
     const nowSec = (performance.now() - this.startTime) / 1000;
     this.activeMeeting = {
       meetingId,
-      scope: resolvedRole === 'executive' ? 'executive' : resolvedRole === 'delivery' ? 'workorder' : 'floor',
+      scope: resolvedRole === 'executive' ? 'executive' : resolvedRole === 'qa' ? 'workorder' : 'floor',
       title,
       floorNo: resolvedFloorNo,
       floorName,
@@ -2032,7 +2032,7 @@ export class BuildingSceneController {
             desk.statusLabel.includes('permission')
               ? '权限申请 → 总监'
               : desk.roleType === 'boss'
-                ? '异常处理 → 参谋'
+                ? '异常处理 → 统筹'
                 : '卡住求助 → 主管',
             0.38,
             0.35
@@ -2048,7 +2048,7 @@ export class BuildingSceneController {
       const mate = floor.desks.find(
         (d) => d.employeeId !== mgr?.employeeId && !d.isStale && d.visualState === 'idle'
       );
-      if (mgr && mate && (spaceRole === 'delivery' || spaceRole === 'admin')) {
+      if (mgr && mate && (spaceRole === 'qa' || spaceRole === 'operations' || spaceRole === 'admin')) {
         addFlow(mgr.employeeId, mate.employeeId, 0x38bdf8, '#38bdf8', null, 0.18, 0.05);
       }
     }

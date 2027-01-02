@@ -105,13 +105,13 @@ export function computeFloorDeskSlots(spaceRole: FloorSpaceRole, count: number):
     return xs.map((x, i) => ({ x, z: zs[i] ?? -1.1, rotY: 0 }));
   }
 
-  // Delivery / QA floor: open left half, completely unobstructed by right-side 4-gate pipeline
-  if (spaceRole === 'delivery' && count <= 3) {
+  // QA floor: open left half, completely unobstructed by right-side 4-gate pipeline
+  if (spaceRole === 'qa' && count <= 3) {
     const xs = count === 1 ? [-3.2] : count === 2 ? [-4.65, -1.9] : [-4.7, -2.1, 0.5];
     return xs.map((x) => ({ x, z: 0.35, rotY: 0 }));
   }
 
-  // Small-to-medium floors (Research, Admin, Ops, General, <=4 staff): generous single panoramic row
+  // Small-to-medium floors (Product, Operations, Admin, Ops, General, <=4 staff): generous single panoramic row
   if (count <= 4) {
     const usableW = slabW - 2.4;
     const step = usableW / count;
@@ -476,7 +476,7 @@ export function createWorkstationUnit(params: {
   };
 
   addMonitor(monitorX, 0.36, -0.34, 0.52, 0.31);
-  if ((spaceRole === 'tech' || spaceRole === 'ops' || spaceRole === 'research') && !isReception) {
+  if ((spaceRole === 'tech' || spaceRole === 'ops' || spaceRole === 'product' || spaceRole === 'qa') && !isReception) {
     addMonitor(monitorX + 0.36, 0.14, -0.92, 0.38, 0.26);
   }
 
@@ -680,33 +680,31 @@ export function createWorkstationUnit(params: {
       neckArc.position.set(0, 0.24, 0.115);
       upperBody.add(neckArc);
     }
-  } else if (persona.outfitStyle === 'lab_coat') {
-    // Open crisp white scientist lab coat revealing colored inner top + red ID lanyard badge!
+  } else if (persona.outfitStyle === 'design_jacket') {
+    // Modern studio open cardigan/jacket with bright accent tee and lanyard badge
     const innerTop = new THREE.Mesh(new THREE.BoxGeometry(0.135, 0.36, 0.045), innerMat);
     innerTop.position.set(0, 0.05, 0.125);
     upperBody.add(innerTop);
     characterMeshes.push({ mesh: innerTop, activeColor: persona.innerColor });
 
-    // Coat collar & front flaps
     for (const sx of [-1, 1]) {
-      const flap = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.34, 0.032), primaryMat);
-      flap.position.set(sx * 0.088, 0.04, 0.138);
-      upperBody.add(flap);
-      characterMeshes.push({ mesh: flap, activeColor: persona.primaryColor });
+      const lapel = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.34, 0.032), primaryMat);
+      lapel.position.set(sx * 0.088, 0.04, 0.138);
+      upperBody.add(lapel);
+      characterMeshes.push({ mesh: lapel, activeColor: persona.primaryColor });
     }
 
     if (!isStale) {
-      // Lanyard cord + visible ID card badge (matching Scholar 00:31!)
       const badge = new THREE.Mesh(
         new THREE.BoxGeometry(0.052, 0.074, 0.018),
-        new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.3 })
+        new THREE.MeshStandardMaterial({ color: persona.accentColor, roughness: 0.3 })
       );
       badge.position.set(0.015, 0.01, 0.155);
       upperBody.add(badge);
       for (const sx of [-1, 1]) {
         const strap = new THREE.Mesh(
           new THREE.BoxGeometry(0.012, 0.2, 0.015),
-          new THREE.MeshStandardMaterial({ color: 0xf43f5e, roughness: 0.4 })
+          new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4 })
         );
         strap.position.set(sx * 0.032, 0.14, 0.15);
         strap.rotation.z = sx * 0.16;
@@ -1187,48 +1185,58 @@ function createBeanbagLounge(): THREE.Group {
   return g;
 }
 
-/** 4F Scientific Lab Bench with Microscope & Glowing Test Tubes */
-function createScienceLabBench(): THREE.Group {
+/** Product & Design Studio: UX Prototype Display Stand & Sticky-Note Color Board */
+function createProductDesignStudio(): THREE.Group {
   const g = new THREE.Group();
-  const bench = new THREE.Mesh(
-    new THREE.BoxGeometry(1.55, 0.6, 0.64),
-    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35 })
+  const standMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.5, roughness: 0.35 });
+  const desk = new THREE.Mesh(
+    new THREE.BoxGeometry(1.5, 0.58, 0.62),
+    new THREE.MeshStandardMaterial({ color: 0xe7dfd5, roughness: 0.45 })
   );
-  bench.position.y = 0.3;
-  bench.castShadow = true;
-  g.add(bench);
+  desk.position.y = 0.29;
+  desk.castShadow = true;
+  g.add(desk);
 
-  const scopeMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.65, roughness: 0.3 });
-  const base = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.045, 0.26), scopeMat);
-  base.position.set(-0.38, 0.63, 0);
-  g.add(base);
-  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.3, 0.055), scopeMat);
-  arm.position.set(-0.44, 0.78, -0.05);
-  arm.rotation.x = 0.25;
-  g.add(arm);
-  const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.22, 10), scopeMat);
-  tube.position.set(-0.38, 0.86, 0.04);
-  tube.rotation.x = -0.35;
-  g.add(tube);
+  // Angled wireframe prototype display board
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.62, 0.05), standMat);
+  frame.position.set(-0.18, 0.94, -0.06);
+  frame.rotation.x = -0.14;
+  g.add(frame);
 
-  const rack = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.075, 0.15), scopeMat);
-  rack.position.set(0.3, 0.64, 0);
-  g.add(rack);
+  const canvasBoard = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.84, 0.54),
+    new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.25 })
+  );
+  canvasBoard.position.set(-0.18, 0.94, -0.03);
+  canvasBoard.rotation.x = -0.14;
+  g.add(canvasBoard);
 
-  const tubeColors = [0x10e898, 0x38bdf8, 0xf472b6, 0xfbbf24];
-  tubeColors.forEach((col, i) => {
-    const tt = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.026, 0.026, 0.22, 10),
+  // Colorful UI sticky cards on board
+  const noteColors = [0x10e898, 0x38bdf8, 0xfbbf24, 0xf472b6];
+  noteColors.forEach((col, i) => {
+    const note = new THREE.Mesh(
+      new THREE.BoxGeometry(0.15, 0.14, 0.014),
       new THREE.MeshStandardMaterial({
         color: col,
         emissive: col,
-        emissiveIntensity: 1.45,
-        roughness: 0.15
+        emissiveIntensity: 0.45,
+        roughness: 0.3
       })
     );
-    tt.position.set(0.11 + i * 0.125, 0.77, 0);
-    g.add(tt);
+    note.position.set(-0.44 + i * 0.18, 0.98 - (i % 2) * 0.12, -0.015);
+    note.rotation.x = -0.14;
+    g.add(note);
   });
+
+  // Design tablet on the right side of the studio desk
+  const tablet = new THREE.Mesh(
+    new THREE.BoxGeometry(0.36, 0.025, 0.26),
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.4, roughness: 0.3 })
+  );
+  tablet.position.set(0.46, 0.6, 0.06);
+  tablet.rotation.y = -0.22;
+  g.add(tablet);
+
   return g;
 }
 
@@ -1358,7 +1366,7 @@ function createExecutiveConferenceTable(): THREE.Group {
 }
 
 /**
- * Populates floor-specific cinematic decor with 100% clear foreground sightlines for all 19 staff,
+ * Populates floor-specific cinematic decor with 100% clear foreground sightlines for all active staff,
  * plus live PostgreSQL project progress rendered directly onto every floor's glowing back wallboard!
  */
 export function createFloorDecor(
@@ -1467,8 +1475,8 @@ export function createFloorDecor(
     const shelf = createBookshelf();
     shelf.position.set(4.9, 0, backZ + 0.26);
     g.add(shelf);
-  } else if (theme.spaceRole === 'delivery') {
-    // Delivery & QA: 4-Gate Quality Pipeline shifted right & forward clear of the central back wallboard!
+  } else if (theme.spaceRole === 'qa') {
+    // QA: 4-Gate Quality Pipeline shifted right & forward clear of the central back wallboard
     const pipeline = createFourGatePipeline();
     pipeline.position.set(3.55, 0, 0.72);
     pipeline.scale.set(0.86, 0.86, 0.86);
@@ -1477,8 +1485,8 @@ export function createFloorDecor(
     const lounge = createBeanbagLounge();
     lounge.position.set(4.65, 0, 2.45);
     g.add(lounge);
-  } else if (theme.spaceRole === 'research') {
-    // Research: dual bookshelves + science lab bench tucked to front-right corner
+  } else if (theme.spaceRole === 'product') {
+    // Product & Design: dual bookshelves + UX prototype studio table tucked to front-right corner
     const s1 = createBookshelf();
     s1.position.set(-4.65, 0, backZ + 0.26);
     g.add(s1);
@@ -1486,10 +1494,10 @@ export function createFloorDecor(
     s2.position.set(4.65, 0, backZ + 0.26);
     g.add(s2);
 
-    const labBench = createScienceLabBench();
-    labBench.position.set(5.2, 0, 2.35);
-    labBench.rotation.y = -0.45;
-    g.add(labBench);
+    const studio = createProductDesignStudio();
+    studio.position.set(5.1, 0, 2.35);
+    studio.rotation.y = -0.45;
+    g.add(studio);
   } else if (theme.spaceRole === 'tech' || theme.spaceRole === 'ops') {
     const r1 = createServerRack();
     r1.position.set(-5.35, 0, backZ + 0.46);
@@ -1497,7 +1505,7 @@ export function createFloorDecor(
     const r2 = createServerRack();
     r2.position.set(5.35, 0, backZ + 0.46);
     g.add(r2);
-  } else if (theme.spaceRole === 'admin') {
+  } else if (theme.spaceRole === 'operations' || theme.spaceRole === 'admin') {
     const s1 = createBookshelf();
     s1.position.set(-4.55, 0, backZ + 0.26);
     g.add(s1);

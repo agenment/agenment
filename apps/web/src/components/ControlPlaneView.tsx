@@ -40,7 +40,7 @@ interface ControlPlaneProps {
     egress_strict_mode: boolean;
     telemetry_enabled: boolean;
   } | null;
-  employees: Array<{ id: string; code: string; name: string; title: string; is_human?: boolean }>;
+  employees: Array<{ id: string; code: string; name: string; title: string; is_human?: boolean; role_type?: string }>;
   onToast: (msg: string, isError?: boolean) => void;
   onRefreshGlobal: () => void;
 }
@@ -267,7 +267,7 @@ export const ControlPlaneView: React.FC<ControlPlaneProps> = ({
   const aiEmployees = employees.filter((e) => !e.is_human);
 
   const testModelFallback = async () => {
-    const aiEmp = aiEmployees.find((e) => e.code === 'EMP-013') || aiEmployees[0];
+    const aiEmp = aiEmployees.find((e) => e.role_type === 'worker') || aiEmployees[0];
     if (!aiEmp) {
       onToast('当前公司暂无 AI 员工可供测试', true);
       return;

@@ -7,12 +7,12 @@ echo "=== 1. Health Check (Telemetry Off) ==="
 curl -sf "$API_URL/healthz" | tee /dev/stderr | grep -q '"telemetryEnabled":false'
 
 echo ""
-echo "=== 2. Companies & 19 Preset Positions ==="
+echo "=== 2. Companies & Starter Internet Company Org ==="
 COMPANY_ID=$(curl -sf "$API_URL/api/companies" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const c=d.companies.find(x=>x.slug==='demo-hq'); console.log(c.id);")
 echo "Primary Company ID: $COMPANY_ID"
 EMP_COUNT=$(curl -sf -H "x-company-id: $COMPANY_ID" "$API_URL/api/employees" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.employees.length);")
 echo "Active Employees: $EMP_COUNT"
-test "$EMP_COUNT" -ge 19
+test "$EMP_COUNT" -ge 10
 
 echo ""
 echo "=== 3. 3D Building Snapshot & Stale State Detection ==="

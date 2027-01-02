@@ -1,9 +1,10 @@
 export type FloorSpaceRole =
   | 'executive'
-  | 'delivery'
-  | 'research'
+  | 'product'
   | 'tech'
+  | 'qa'
   | 'ops'
+  | 'operations'
   | 'admin'
   | 'lobby'
   | 'general';
@@ -22,15 +23,18 @@ const CODE_TO_SPACE_ROLE: Record<string, FloorSpaceRole> = {
   exec: 'executive',
   board: 'executive',
   hq: 'executive',
-  delivery: 'delivery',
-  qa: 'delivery',
-  quality: 'delivery',
-  pmo: 'delivery',
-  control: 'delivery',
-  research: 'research',
-  lab: 'research',
-  science: 'research',
-  ai: 'research',
+  product: 'product',
+  design: 'product',
+  ux: 'product',
+  ui: 'product',
+  data: 'product',
+  analytics: 'product',
+  qa: 'qa',
+  quality: 'qa',
+  test: 'qa',
+  delivery: 'qa',
+  pmo: 'qa',
+  control: 'qa',
   tech: 'tech',
   engineering: 'tech',
   dev: 'tech',
@@ -39,11 +43,14 @@ const CODE_TO_SPACE_ROLE: Record<string, FloorSpaceRole> = {
   infra: 'ops',
   sre: 'ops',
   compute: 'ops',
+  operations: 'operations',
+  growth: 'operations',
+  marketing: 'operations',
+  support: 'operations',
   admin: 'admin',
   finance: 'admin',
   hr: 'admin',
   legal: 'admin',
-  operations: 'admin',
   lobby: 'lobby',
   reception: 'lobby',
   frontdesk: 'lobby'
@@ -52,7 +59,7 @@ const CODE_TO_SPACE_ROLE: Record<string, FloorSpaceRole> = {
 /**
  * Decouples a department's architectural/functional role from its physical floor number.
  * A 2-floor subsidiary with 1F Ops + 2F Executive gets Ops racks on 1F and Executive suite on 2F,
- * never mistaking 1F for a reception lobby or forcing Executive onto 6F.
+ * never forcing Executive onto a fixed top floor.
  */
 export function resolveFloorSpaceRole(
   departmentCode: string,
@@ -62,11 +69,12 @@ export function resolveFloorSpaceRole(
   if (CODE_TO_SPACE_ROLE[code]) return CODE_TO_SPACE_ROLE[code];
 
   const name = departmentName.trim();
-  if (/决策|总裁|董事|高管|管理层/.test(name)) return 'executive';
-  if (/交付|品控|质量|总控|验收/.test(name)) return 'delivery';
-  if (/科研|研究|算法|实验/.test(name)) return 'research';
+  if (/总经办|决策|总裁|董事|高管|管理层/.test(name)) return 'executive';
+  if (/产品|设计|交互|视觉|数据|分析|增长/.test(name)) return 'product';
+  if (/质量|测试|验收|交付|品控|审计|风控/.test(name)) return 'qa';
   if (/运维|算力|机房|基础设施|网管/.test(name)) return 'ops';
-  if (/技术|研发|工程|开发|产品/.test(name)) return 'tech';
+  if (/研发|技术|工程|开发/.test(name)) return 'tech';
+  if (/运营|市场|渠道|客户|增长/.test(name)) return 'operations';
   if (/职能|行政|财务|人事|法务|综合/.test(name)) return 'admin';
   if (/大堂|前台|迎宾|接待/.test(name)) return 'lobby';
   return 'general';
@@ -92,7 +100,7 @@ export function formatDeskSlot(floorNo: number, seatIndexOnFloor: number): strin
 }
 
 /**
- * Extracts an explicit floor prefix (e.g. "6F-A1" -> 6) if present, or null when unprefixed.
+ * Extracts an explicit floor prefix (e.g. "5F-A1" -> 5) if present, or null when unprefixed.
  */
 export function parseDeskSlotFloor(deskSlot: string): number | null {
   const match = deskSlot.trim().match(/^(\d+)F-/i);
@@ -112,7 +120,7 @@ export function alignDeskSlotToFloor(deskSlot: string, floorNo: number): string 
 
 /**
  * Resolves the appropriate real meeting floor for any company regardless of how many floors it has.
- * Guarantees meetings never target a non-existent floor like 6F or 5F in a 2-floor company.
+ * Guarantees meetings never target a non-existent floor in a compact company.
  */
 export function resolveMeetingFloor<T extends FloorDescriptor>(
   floors: ReadonlyArray<T>,
@@ -134,8 +142,8 @@ export function resolveMeetingFloor<T extends FloorDescriptor>(
 
   if (scope === 'workorder') {
     return (
-      sortedAsc.find((f) => roleOf(f) === 'delivery') ??
-      sortedAsc.find((f) => roleOf(f) === 'ops' || roleOf(f) === 'tech' || roleOf(f) === 'research') ??
+      sortedAsc.find((f) => roleOf(f) === 'qa') ??
+      sortedAsc.find((f) => roleOf(f) === 'tech' || roleOf(f) === 'product' || roleOf(f) === 'ops') ??
       sortedAsc[sortedAsc.length - 1]
     );
   }
@@ -146,7 +154,7 @@ export function resolveMeetingFloor<T extends FloorDescriptor>(
   }
 
   return (
-    sortedAsc.find((f) => roleOf(f) === 'tech' || roleOf(f) === 'ops') ??
+    sortedAsc.find((f) => roleOf(f) === 'tech' || roleOf(f) === 'product' || roleOf(f) === 'ops') ??
     sortedAsc.find((f) => roleOf(f) !== 'lobby') ??
     sortedAsc[0]
   );

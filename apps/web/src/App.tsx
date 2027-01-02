@@ -83,7 +83,7 @@ export default function App() {
   const [showMobileNav, setShowMobileNav] = useState(false);
   const [newCompName, setNewCompName] = useState('');
   const [newCompSlug, setNewCompSlug] = useState('');
-  const [newCompPreset19, setNewCompPreset19] = useState(true);
+  const [newCompStarterOrg, setNewCompStarterOrg] = useState(true);
 
   useEscapeKey(showNewCompany, () => setShowNewCompany(false));
   useEscapeKey(showMobileNav, () => setShowMobileNav(false));
@@ -298,19 +298,19 @@ export default function App() {
         body: {
           name: newCompName.trim(),
           slug: newCompSlug.trim().toLowerCase(),
-          bootstrapPreset19: newCompPreset19
+          bootstrapStarterOrg: newCompStarterOrg
         }
       });
       setShowNewCompany(false);
       setNewCompName('');
       setNewCompSlug('');
-      setNewCompPreset19(true);
+      setNewCompStarterOrg(true);
       await loadCompanies();
       handleSwitchCompany(res.company.id);
       showToast(
-        newCompPreset19
-          ? `已成立新虚拟公司「${res.company.name}」，预置 6 层 19 岗位且账本独立隔离`
-          : `已成立新虚拟公司「${res.company.name}」，以 1F 决策层起步且账本独立隔离`
+        newCompStarterOrg
+          ? `已成立新虚拟公司「${res.company.name}」，已按标准互联网公司模板初始化且账本独立隔离`
+          : `已成立新虚拟公司「${res.company.name}」，以 1F 总经办单部门起步且账本独立隔离`
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '创建公司失败', true);
@@ -843,18 +843,18 @@ export default function App() {
             <label className="flex items-start gap-2 text-xs text-zinc-700 cursor-pointer pt-0.5">
               <input
                 type="checkbox"
-                checked={newCompPreset19}
-                onChange={(e) => setNewCompPreset19(e.target.checked)}
+                checked={newCompStarterOrg}
+                onChange={(e) => setNewCompStarterOrg(e.target.checked)}
                 className="mt-0.5"
               />
               <span>
-                预置标准 6 层 19 岗位总部编制（取消勾选则以 1F 决策层单层起步，后续按需逐层扩展）
+                预置标准互联网公司起步模板（总经办、产品设计部、研发部、质量保障部、运营与职能部；取消勾选则以单部门起步按需扩编）
               </span>
             </label>
             <p className="text-[11px] text-stone-500">
-              {newCompPreset19
-                ? '将自动一键预置 6 层部门、19 岗位编制、初始心跳与默认对外动作批准线。'
-                : '将创建 1F 决策层与默认对外动作批准线，可在「编制排班」按需扩编。'}
+              {newCompStarterOrg
+                ? '将自动创建标准互联网公司起步部门与岗位、初始心跳及默认对外动作批准线，后续可在「编制排班」自由增删。'
+                : '将创建 1F 总经办与默认对外动作批准线，可在「编制排班」按需扩编。'}
             </p>
             <div className="flex gap-2">
               <button

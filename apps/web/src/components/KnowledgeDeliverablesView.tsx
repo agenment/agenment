@@ -62,7 +62,7 @@ interface PerfData {
 
 export const KnowledgeDeliverablesView: React.FC<{
   ctx: ApiContext;
-  employees: Array<{ id: string; code: string; name: string; title: string }>;
+  employees: Array<{ id: string; code: string; name: string; title: string; is_human?: boolean }>;
   onToast: (msg: string, isError?: boolean) => void;
 }> = ({ ctx, employees, onToast }) => {
   const [handbooks, setHandbooks] = useState<HandbookRow[]>([]);
@@ -95,7 +95,7 @@ export const KnowledgeDeliverablesView: React.FC<{
     const valid = employees.some((e) => e.id === selectedEmpId);
     const target = valid
       ? selectedEmpId
-      : (employees.find((e) => e.code === 'EMP-008')?.id || employees[0]?.id || '');
+      : (employees.find((e) => !e.is_human)?.id || employees[0]?.id || '');
     if (!target) {
       setSelectedEmpId('');
       setEmpMemories([]);
