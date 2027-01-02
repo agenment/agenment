@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
-import { resolveContext } from '../lib/auth.js';
+import { hasFullCompanyVisibility, resolveContext } from '../lib/auth.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { appendLedgerEvent } from '../lib/events.js';
 import {
@@ -13,6 +13,20 @@ import {
 export async function registerDeliverableRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/deliverables', async (req) => {
     const actor = await resolveContext(req);
+    const params: unknown[] = [actor.companyId];
+    let scopeSql = '';
+    if (!hasFullCompanyVisibility(actor) && actor.employeeId) {
+      params.push(actor.employeeId);
+      const empIdx = params.length;
+      params.push(actor.departmentId);
+      const deptIdx = params.length;
+      scopeSql = ` AND (
+        d.producer_id = $${empIdx}
+        OR d.reviewer_id = $${empIdx}
+        OR p.department_id = $${deptIdx}
+        OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = COALESCE(d.project_id, w.project_id) AND pm.employee_id = $${empIdx})
+      )`;
+    }
     const res = await pool.query(
       `SELECT d.*,
               p.name AS producer_name, p.code AS producer_code, p.title AS producer_title,
@@ -24,9 +38,9 @@ export async function registerDeliverableRoutes(app: FastifyInstance): Promise<v
        LEFT JOIN employees r ON r.id = d.reviewer_id
        LEFT JOIN work_orders w ON w.id = d.work_order_id
        LEFT JOIN projects prj ON prj.id = COALESCE(d.project_id, w.project_id)
-       WHERE d.company_id = $1
+       WHERE d.company_id = $1 ${scopeSql}
        ORDER BY d.created_at DESC`,
-      [actor.companyId]
+      params
     );
     return { deliverables: res.rows };
   });

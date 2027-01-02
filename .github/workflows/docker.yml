@@ -26,7 +26,7 @@ env:
 
 jobs:
   verify:
-    name: Build Multi-Arch & Smoke Test
+    name: Build Multi-Arch & Microservices Smoke Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +44,45 @@ jobs:
           cache-from: type=gha,scope=agenment-api
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-api' || '' }}
 
+      - name: Build multi-arch Gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=gateway
+            SERVICE_PORT=3100
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-gateway
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-gateway' || '' }}
+
+      - name: Build multi-arch Identity-Auth image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=identity-auth
+            SERVICE_PORT=3101
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-identity-auth
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-identity-auth' || '' }}
+
+      - name: Build multi-arch Ledger-Realtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=ledger-realtime
+            SERVICE_PORT=3102
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-ledger-realtime
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-ledger-realtime' || '' }}
+
       - name: Build multi-arch Web image
         uses: docker/build-push-action@v6
         with:
@@ -54,7 +93,7 @@ jobs:
           cache-from: type=gha,scope=agenment-web
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-web' || '' }}
 
-      - name: Load API image for container smoke test
+      - name: Load amd64 images for full microservices smoke test
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -64,7 +103,46 @@ jobs:
           tags: agenment-api:ci
           cache-from: type=gha,scope=agenment-api
 
-      - name: Load Web image for container smoke test
+      - name: Load Gateway amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=gateway
+            SERVICE_PORT=3100
+          platforms: linux/amd64
+          load: true
+          tags: agenment-gateway:ci
+          cache-from: type=gha,scope=agenment-gateway
+
+      - name: Load Identity-Auth amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=identity-auth
+            SERVICE_PORT=3101
+          platforms: linux/amd64
+          load: true
+          tags: agenment-identity-auth:ci
+          cache-from: type=gha,scope=agenment-identity-auth
+
+      - name: Load Ledger-Realtime amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=ledger-realtime
+            SERVICE_PORT=3102
+          platforms: linux/amd64
+          load: true
+          tags: agenment-ledger-realtime:ci
+          cache-from: type=gha,scope=agenment-ledger-realtime
+
+      - name: Load Web amd64 image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -74,18 +152,20 @@ jobs:
           tags: agenment-web:ci
           cache-from: type=gha,scope=agenment-web
 
-      - name: Run container stack smoke test
+      - name: Run full microservices container stack smoke test
         run: |
           set -euo pipefail
           docker network create agenment-ci-net
 
-          docker run -d --name agenment-ci-postgres \
-            --network agenment-ci-net \
-            --network-alias postgres \
-            -e POSTGRES_DB=agenment \
-            -e POSTGRES_USER=agenment \
-            -e POSTGRES_PASSWORD=agenment_ci_pass \
+          docker run -d --name agenment-ci-postgres --network agenment-ci-net --network-alias postgres \
+            -e POSTGRES_DB=agenment -e POSTGRES_USER=agenment -e POSTGRES_PASSWORD=agenment_ci_pass \
             postgres:16-alpine
+
+          docker run -d --name agenment-ci-redis --network agenment-ci-net --network-alias redis \
+            redis:7-alpine
+
+          docker run -d --name agenment-ci-nats --network agenment-ci-net --network-alias nats \
+            nats:2-alpine -js -m 8222
 
           for i in $(seq 1 40); do
             if docker exec -e PGPASSWORD=agenment_ci_pass agenment-ci-postgres \
@@ -94,61 +174,86 @@ jobs:
             fi
             sleep 1
           done
-          docker exec -e PGPASSWORD=agenment_ci_pass agenment-ci-postgres \
-            psql -h 127.0.0.1 -U agenment -d agenment -c 'SELECT 1' >/dev/null
 
-          docker run -d --name agenment-ci-api \
-            --network agenment-ci-net \
-            --network-alias api \
-            -p 127.0.0.1:3100:3100 \
-            -e PORT=3100 \
-            -e HOST=0.0.0.0 \
-            -e DATABASE_URL=postgresql://agenment:agenment_ci_pass@postgres:5432/agenment \
-            -e MASTER_SECRET_KEY=ci-ephemeral-test-secret-key \
-            -e CORS_ORIGINS=http://127.0.0.1:5179,http://localhost:5179 \
-            -e TELEMETRY_ENABLED=false \
+          DB_URL="postgresql://agenment:agenment_ci_pass@postgres:5432/agenment"
+          INT_SEC="ci-internal-hmac-secret"
+
+          docker run -d --name agenment-ci-api --network agenment-ci-net --network-alias api \
+            -e PORT=3103 -e HOST=0.0.0.0 -e DISABLE_EMBEDDED_GATEWAY_ROUTES=true \
+            -e DATABASE_URL="${DB_URL}" -e MASTER_SECRET_KEY=ci-ephemeral-test-secret-key \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-api:ci
 
-          docker run -d --name agenment-ci-web \
-            --network agenment-ci-net \
-            -p 127.0.0.1:5179:80 \
-            agenment-web:ci
+          for i in $(seq 1 40); do
+            if docker exec agenment-ci-api node -e "fetch('http://127.0.0.1:3103/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          docker run -d --name agenment-ci-identity --network agenment-ci-net --network-alias identity-auth \
+            -e PORT=3101 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-identity-auth:ci
+
+          docker run -d --name agenment-ci-realtime --network agenment-ci-net --network-alias ledger-realtime \
+            -e PORT=3102 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e REDIS_URL=redis://redis:6379 -e NATS_URL=nats://nats:4222 \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-ledger-realtime:ci
+
+          docker run -d --name agenment-ci-gateway --network agenment-ci-net --network-alias gateway \
+            -p 127.0.0.1:3100:3100 \
+            -e PORT=3100 -e HOST=0.0.0.0 -e REDIS_URL=redis://redis:6379 \
+            -e IDENTITY_AUTH_URL=http://identity-auth:3101 \
+            -e LEDGER_REALTIME_URL=http://ledger-realtime:3102 \
+            -e CORE_API_URL=http://api:3103 \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-gateway:ci
+
+          docker run -d --name agenment-ci-web --network agenment-ci-net \
+            -p 127.0.0.1:5179:80 agenment-web:ci
 
           for i in $(seq 1 40); do
-            if curl -sf http://127.0.0.1:3100/healthz >/dev/null 2>&1; then
-              break
-            fi
+            if curl -sf http://127.0.0.1:3100/readyz | grep -q '"ok":true'; then break; fi
             sleep 1
           done
 
-          for i in $(seq 1 20); do
-            if curl -sf http://127.0.0.1:5179/ >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-
-          curl -sf http://127.0.0.1:3100/healthz | grep -q '"telemetryEnabled":false'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"ok":true'
           curl -sf http://127.0.0.1:5179/ | grep -q '<div id="root">'
 
-          COMPANY_ID=$(curl -sf http://127.0.0.1:5179/api/companies | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); const c = d.companies.find((x) => x.slug === 'demo-hq'); if (!c) process.exit(1); console.log(c.id);")
-          EMP_COUNT=$(curl -sf -H "x-company-id: ${COMPANY_ID}" http://127.0.0.1:5179/api/employees | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.employees.length);")
-          echo "Verified containerized stack: company=${COMPANY_ID}, employees=${EMP_COUNT}"
+          # Verify login via gateway -> identity-auth-svc
+          TOKEN=$(curl -sf -X POST -H "content-type: application/json" \
+            -d '{"account":"director@agenment.local","password":"agenment123"}' \
+            http://127.0.0.1:5179/api/auth/login | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!d.token) process.exit(1); console.log(d.token);")
+
+          COMPANY_ID=$(curl -sf -H "authorization: Bearer ${TOKEN}" http://127.0.0.1:5179/api/companies | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); const c = d.companies.find((x) => x.slug === 'demo-hq'); if (!c) process.exit(1); console.log(c.id);")
+          EMP_COUNT=$(curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" http://127.0.0.1:5179/api/employees | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.employees.length);")
           test "${EMP_COUNT}" -ge 10
 
-          # Verify image hygiene: no bundled backup snapshots or native addons in API runtime
+          # Verify Redis snapshot projection & Personal Inbox via gateway -> ledger-realtime-svc
+          curl -sf -D /tmp/snap.hdr -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/building/snapshot >/dev/null
+          grep -qi "x-projection-driver: redis" /tmp/snap.hdr
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/inbox/summary | grep -q '"totalActionable"'
+
+          echo "Verified full 8-container microservices stack: company=${COMPANY_ID}, employees=${EMP_COUNT}"
           docker exec agenment-ci-api sh -c 'test ! -d /app/apps/api/backups && test -z "$(find /app -name "*.node" -print -quit)"'
 
       - name: Print container logs on failure
         if: failure()
         run: |
           docker logs agenment-ci-api || true
+          docker logs agenment-ci-identity || true
+          docker logs agenment-ci-realtime || true
+          docker logs agenment-ci-gateway || true
           docker logs agenment-ci-web || true
 
       - name: Clean up smoke test containers
         if: always()
         run: |
-          docker rm -f agenment-ci-web agenment-ci-api agenment-ci-postgres >/dev/null 2>&1 || true
+          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
           docker network rm agenment-ci-net >/dev/null 2>&1 || true
 
   publish:
@@ -165,12 +270,35 @@ jobs:
         include:
           - image: agenment-api
             dockerfile: docker/Dockerfile.api
+            build_args: ""
             title: Agenment API
-            description: Control-plane API server for the Agenment virtual company operating system
+            description: Core control-plane service for the Agenment virtual company operating system
+          - image: agenment-gateway
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=gateway
+              SERVICE_PORT=3100
+            title: Agenment Gateway
+            description: Edge API and WebSocket gateway with auth assertions and rate limiting for Agenment
+          - image: agenment-identity-auth
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=identity-auth
+              SERVICE_PORT=3101
+            title: Agenment Identity & Auth Service
+            description: User accounts, SSO, memberships, delegations, and multi-level approval chain service for Agenment
+          - image: agenment-ledger-realtime
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=ledger-realtime
+              SERVICE_PORT=3102
+            title: Agenment Ledger & Realtime Service
+            description: Outbox relay, NATS/Redis fan-out, snapshot projection cache, and personal inbox service for Agenment
           - image: agenment-web
             dockerfile: docker/Dockerfile.web
+            build_args: ""
             title: Agenment Web
-            description: 3D virtual company building and control-plane frontend for Agenment
+            description: Personal workbench, 3D company cockpit, and control-plane frontend for Agenment
 
     steps:
       - uses: actions/checkout@v4
@@ -217,6 +345,7 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile }}
+          build-args: ${{ matrix.build_args }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}

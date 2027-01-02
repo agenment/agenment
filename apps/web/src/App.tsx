@@ -5,7 +5,9 @@ import {
   ChevronDown,
   FolderKanban,
   HelpCircle,
+  Inbox,
   Kanban,
+  KeyRound,
   Menu,
   Plus,
   Shield,
@@ -13,8 +15,14 @@ import {
   Workflow,
   X
 } from 'lucide-react';
-import { apiFetch, formatRoleLabel, type ApiContext } from './lib/api';
+import { apiFetch, buildWsUrl, formatRoleLabel, type ApiContext } from './lib/api';
 import { useEscapeKey } from './lib/useEscapeKey';
+import { InboxWorkbenchView } from './components/InboxWorkbenchView';
+import {
+  AccountAuthModal,
+  type AuthMembershipSummary,
+  type AuthUserSummary
+} from './components/AccountAuthModal';
 import { Building3DView, type BuildingSnapshot } from './components/Building3DView';
 import { ProjectsView } from './components/ProjectsView';
 import { KanbanView } from './components/KanbanView';
@@ -48,15 +56,15 @@ export interface AppEmployee {
   floor_no?: number;
 }
 
-type TabId = 'building' | 'projects' | 'kanban' | 'workflows' | 'org' | 'knowledge' | 'control';
+type TabId = 'inbox' | 'building' | 'projects' | 'kanban' | 'workflows' | 'org' | 'knowledge' | 'control';
 
-const VALID_TABS: TabId[] = ['building', 'projects', 'kanban', 'workflows', 'org', 'knowledge', 'control'];
+const VALID_TABS: TabId[] = ['inbox', 'building', 'projects', 'kanban', 'workflows', 'org', 'knowledge', 'control'];
 
 function readUrlState(): { tab: TabId; company: string; project: string | null } {
-  if (typeof window === 'undefined') return { tab: 'building', company: '', project: null };
+  if (typeof window === 'undefined') return { tab: 'inbox', company: '', project: null };
   const sp = new URLSearchParams(window.location.search);
   const rawTab = sp.get('tab') as TabId | null;
-  const tab: TabId = rawTab && VALID_TABS.includes(rawTab) ? rawTab : 'building';
+  const tab: TabId = rawTab && VALID_TABS.includes(rawTab) ? rawTab : 'inbox';
   const company = sp.get('company') || '';
   const project = sp.get('project') || null;
   return { tab, company, project };
@@ -79,6 +87,11 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
   const [showNewCompany, setShowNewCompany] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
+  const [authMemberships, setAuthMemberships] = useState<AuthMembershipSummary[]>([]);
+  const [inboxActionableCount, setInboxActionableCount] = useState(0);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [showMoreNav, setShowMoreNav] = useState(false);
   const [showMobileNav, setShowMobileNav] = useState(false);
   const [newCompName, setNewCompName] = useState('');
@@ -183,40 +196,72 @@ export default function App() {
     });
   }, [companyId]);
 
+  const loadAuthProfile = useCallback(async () => {
+    try {
+      const me = await apiFetch<{
+        authenticated: boolean;
+        user: AuthUserSummary | null;
+        memberships: AuthMembershipSummary[];
+      }>('/api/auth/me', { companyId: '' });
+      setAuthUser(me.authenticated ? me.user : null);
+      setAuthMemberships(me.memberships || []);
+    } catch {
+      setAuthUser(null);
+      setAuthMemberships([]);
+    }
+  }, []);
+
   useEffect(() => {
+    loadAuthProfile().catch(() => undefined);
     loadCompanies().catch(() => undefined);
-  }, [loadCompanies]);
+  }, [loadAuthProfile, loadCompanies]);
 
   useEffect(() => {
     loadCompanyData().catch(() => undefined);
   }, [loadCompanyData]);
 
-  // Query auth context to know whether perspective switching is enabled & whether current actor is super-admin
+  // Query auth context & personal inbox summary whenever company or actor changes
   useEffect(() => {
     if (!companyId) return;
-    apiFetch<{ allowPerspectiveSwitch: boolean; actor: { isSuperAdmin: boolean } }>(
+    apiFetch<{ allowPerspectiveSwitch: boolean; actor: { isSuperAdmin: boolean; employeeId?: string } }>(
       '/api/auth/context',
       { companyId, actorId: safeActorId }
     )
       .then((res) => {
         setAllowPerspectiveSwitch(Boolean(res.allowPerspectiveSwitch));
         setIsSuperAdmin(Boolean(res.actor?.isSuperAdmin));
+        if (!res.allowPerspectiveSwitch && res.actor?.employeeId) {
+          setActorId(res.actor.employeeId);
+        }
       })
       .catch(() => undefined);
-  }, [companyId, safeActorId]);
 
-  // Realtime WebSocket ledger listener strictly subscribed to the active companyId
+    apiFetch<{ totalActionable: number }>('/api/inbox/summary', { companyId, actorId: safeActorId })
+      .then((s) => setInboxActionableCount(Number(s.totalActionable || 0)))
+      .catch(() => setInboxActionableCount(0));
+  }, [companyId, safeActorId, refreshTick]);
+
+  // Realtime WebSocket ledger listener with 300ms batch coalescing & authenticated session token
   useEffect(() => {
     if (!companyId) return;
     let ws: WebSocket | null = null;
     let timer: number | null = null;
+    let coalesceTimer: number | null = null;
     let closedByEffect = false;
     let retryMs = 1000;
 
+    const scheduleCoalescedRefresh = () => {
+      if (coalesceTimer !== null) return;
+      coalesceTimer = window.setTimeout(() => {
+        coalesceTimer = null;
+        loadCompanyData().catch(() => undefined);
+        setRefreshTick((t) => t + 1);
+      }, 300);
+    };
+
     const connect = () => {
       if (closedByEffect) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/events?companyId=${encodeURIComponent(companyId)}`);
+      ws = new WebSocket(buildWsUrl(`/ws/events?companyId=${encodeURIComponent(companyId)}`));
       ws.onopen = () => {
         setWsConnected(true);
         retryMs = 1000;
@@ -234,8 +279,11 @@ export default function App() {
       ws.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data);
-          if (data.type === 'ledger.event' && data.event?.company_id === companyId) {
-            loadCompanyData().catch(() => undefined);
+          if (
+            (data.type === 'ledger.batch' && data.companyId === companyId) ||
+            (data.type === 'ledger.event' && data.event?.company_id === companyId)
+          ) {
+            scheduleCoalescedRefresh();
           }
         } catch {
           // ignore
@@ -247,9 +295,10 @@ export default function App() {
     return () => {
       closedByEffect = true;
       if (timer !== null) window.clearTimeout(timer);
+      if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
       ws?.close();
     };
-  }, [companyId, loadCompanyData]);
+  }, [companyId, loadCompanyData, authUser?.id]);
 
   // Global '?' shortcut to toggle Help Modal
   useEffect(() => {
@@ -318,8 +367,9 @@ export default function App() {
   };
 
   const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode; primaryOnCompact?: boolean }> = [
+    { id: 'inbox', label: '工作台', icon: <Inbox className="w-3.5 h-3.5" />, primaryOnCompact: true },
     { id: 'building', label: '大楼全景', icon: <Building2 className="w-3.5 h-3.5" />, primaryOnCompact: true },
-    { id: 'projects', label: '项目管理', icon: <FolderKanban className="w-3.5 h-3.5" />, primaryOnCompact: true },
+    { id: 'projects', label: '项目管理', icon: <FolderKanban className="w-3.5 h-3.5" /> },
     { id: 'kanban', label: '工作事项', icon: <Kanban className="w-3.5 h-3.5" />, primaryOnCompact: true },
     { id: 'workflows', label: '固定工作流', icon: <Workflow className="w-3.5 h-3.5" /> },
     { id: 'org', label: '编制排班', icon: <Users className="w-3.5 h-3.5" /> },
@@ -460,6 +510,14 @@ export default function App() {
                 >
                   {t.icon}
                   <span>{t.label}</span>
+                  {t.id === 'inbox' && inboxActionableCount > 0 && !active && (
+                    <span
+                      title={`${inboxActionableCount} 项与我相关待办`}
+                      className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[10px] font-semibold tabular-nums shrink-0"
+                    >
+                      {inboxActionableCount}
+                    </span>
+                  )}
                   {t.id === 'control' && attentionCount > 0 && !active && (
                     <span
                       title={`${attentionCount} 项待处理提醒`}
@@ -497,6 +555,14 @@ export default function App() {
                 >
                   {t.icon}
                   <span>{t.label}</span>
+                  {t.id === 'inbox' && inboxActionableCount > 0 && !active && (
+                    <span
+                      title={`${inboxActionableCount} 项与我相关待办`}
+                      className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[10px] font-semibold tabular-nums shrink-0"
+                    >
+                      {inboxActionableCount}
+                    </span>
+                  )}
                   {t.id === 'control' && attentionCount > 0 && !active && (
                     <span className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-semibold tabular-nums">
                       {attentionCount}
@@ -602,6 +668,26 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setShowAuthModal(true)}
+              title={authUser ? `已登录 ${authUser.displayName}，点击管理会话与跨司权限` : '登录真实团队账号或注册'}
+              className={`px-2.5 py-1.5 rounded-lg text-xs border flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                isDarkHeader
+                  ? authUser
+                    ? 'bg-emerald-500/12 border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/20'
+                    : 'bg-white/6 border-white/12 text-slate-200 hover:bg-white/12'
+                  : authUser
+                    ? 'bg-zinc-900 text-white border-zinc-900 hover:bg-zinc-800'
+                    : 'bg-white border-[#dedad0] text-zinc-700 hover:border-stone-400'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline max-w-[78px] truncate">
+                {authUser ? authUser.displayName : '登录'}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowHelp(true)}
               aria-label="打开帮助与操作指南"
               title="使用帮助与图例说明 (快捷键 ?)"
@@ -689,6 +775,28 @@ export default function App() {
 
       {tab !== 'building' && (
         <main className="max-w-[1440px] mx-auto px-3 sm:px-5 py-4 sm:py-5">
+          {tab === 'inbox' && (
+            <InboxWorkbenchView
+              key={`${companyId}:${safeActorId || 'default'}`}
+              ctx={ctx}
+              currentRole={currentRole}
+              actorName={activeActor?.name || authUser?.displayName || ''}
+              actorTitle={activeActor?.title || ''}
+              employees={employees}
+              snapshot={snapshot}
+              refreshTick={refreshTick}
+              onToast={showToast}
+              onRefreshGlobal={() => {
+                loadCompanies().catch(() => undefined);
+                loadCompanyData().catch(() => undefined);
+                setRefreshTick((t) => t + 1);
+              }}
+              onOpenBuilding={() => selectTab('building')}
+              onOpenKanban={() => selectTab('kanban')}
+              onOpenProjects={() => selectTab('projects')}
+              onOpenControl={() => selectTab('control')}
+            />
+          )}
           {tab === 'projects' && (
             <ProjectsView
               key={companyId}
@@ -799,6 +907,22 @@ export default function App() {
         runtimeAdapter={snapshot?.company.runtimeAdapter}
         workstationProvider={snapshot?.company.workstationProvider}
         floors={snapshot?.floors}
+      />
+
+      <AccountAuthModal
+        open={showAuthModal}
+        onClose={() => setShowAuthModal(false)}
+        ctx={ctx}
+        user={authUser}
+        memberships={authMemberships}
+        onAuthChanged={() => {
+          loadAuthProfile().catch(() => undefined);
+          loadCompanies().catch(() => undefined);
+          loadCompanyData().catch(() => undefined);
+          setRefreshTick((t) => t + 1);
+        }}
+        onSwitchCompany={handleSwitchCompany}
+        onToast={showToast}
       />
 
       {/* New Company Modal */}

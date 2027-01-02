@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { pool, withTx } from '../db/pool.js';
-import { requireRoles, resolveContext } from '../lib/auth.js';
+import { hasFullCompanyVisibility, requireRoles, resolveContext } from '../lib/auth.js';
 import { appendLedgerEvent } from '../lib/events.js';
 import {
   assertEmployeeInCompany,
@@ -195,7 +195,21 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
   app.get('/api/projects', async (req) => {
     const actor = await resolveContext(req);
     const projects = await fetchCompanyProjects(actor.companyId);
-    return { projects };
+    if (hasFullCompanyVisibility(actor) || !actor.employeeId) {
+      return { projects };
+    }
+    const pmRes = await pool.query(
+      `SELECT project_id FROM project_members WHERE employee_id = $1`,
+      [actor.employeeId]
+    );
+    const explicitIds = new Set(pmRes.rows.map((r) => String(r.project_id)));
+    const visible = projects.filter(
+      (p) =>
+        explicitIds.has(p.id) ||
+        p.lead_employee_id === actor.employeeId ||
+        p.member_ids.includes(actor.employeeId)
+    );
+    return { projects: visible };
   });
 
   app.post('/api/projects', async (req, reply) => {
@@ -255,11 +269,24 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
       status: z.enum(['planning', 'active', 'on_hold', 'completed']).optional(),
       accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
       leadEmployeeId: z.string().uuid().nullable().optional(),
-      targetDate: z.string().nullable().optional()
+      targetDate: z.string().nullable().optional(),
+      expectedVersion: z.number().int().positive().optional()
     }).parse(req.body);
 
     if (body.leadEmployeeId) {
       await assertEmployeeInCompany(actor.companyId, body.leadEmployeeId, { label: '项目负责人' });
+    }
+
+    if (body.expectedVersion !== undefined) {
+      const curRes = await pool.query(`SELECT version FROM projects WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
+      if (!curRes.rowCount) return reply.code(404).send({ error: 'project_not_found' });
+      if (Number(curRes.rows[0].version || 1) !== body.expectedVersion) {
+        return reply.code(409).send({
+          error: 'version_conflict',
+          currentVersion: Number(curRes.rows[0].version || 1),
+          message: `项目已被其他成员修改（当前版本 v${curRes.rows[0].version}），请刷新后再提交`
+        });
+      }
     }
 
     const updated = await pool.query(
@@ -270,6 +297,7 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
            accent_color = COALESCE($6, accent_color),
            lead_employee_id = CASE WHEN $7::boolean THEN $8::uuid ELSE lead_employee_id END,
            target_date = CASE WHEN $9::boolean THEN $10::timestamptz ELSE target_date END,
+           version = version + 1,
            updated_at = NOW()
        WHERE id = $1 AND company_id = $2
        RETURNING *`,
@@ -298,5 +326,40 @@ export async function registerProjectRoutes(app: FastifyInstance): Promise<void>
     });
 
     return { project: updated.rows[0] };
+  });
+
+  app.post('/api/projects/:id/members', async (req, reply) => {
+    const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const id = assertUuidParam((req.params as { id: string }).id, '项目 ID');
+    const body = z.object({
+      employeeId: z.string().uuid(),
+      projectRole: z.enum(['lead', 'member', 'reviewer', 'observer']).optional().default('member')
+    }).parse(req.body);
+
+    const pCheck = await pool.query(`SELECT id FROM projects WHERE id = $1 AND company_id = $2`, [id, actor.companyId]);
+    if (!pCheck.rowCount) return reply.code(404).send({ error: 'project_not_found' });
+    await assertEmployeeInCompany(actor.companyId, body.employeeId, { label: '项目成员' });
+
+    await pool.query(
+      `INSERT INTO project_members (project_id, employee_id, project_role)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (project_id, employee_id) DO UPDATE SET project_role = EXCLUDED.project_role`,
+      [id, body.employeeId, body.projectRole]
+    );
+    return reply.code(201).send({ ok: true, projectId: id, employeeId: body.employeeId, projectRole: body.projectRole });
+  });
+
+  app.delete('/api/projects/:id/members/:employeeId', async (req, reply) => {
+    const actor = await resolveContext(req);
+    if (!requireRoles(actor, ['boss', 'manager'], reply)) return;
+    const id = assertUuidParam((req.params as { id: string }).id, '项目 ID');
+    const empId = assertUuidParam((req.params as { employeeId: string }).employeeId, '员工 ID');
+    await pool.query(
+      `DELETE FROM project_members pm USING projects p
+       WHERE pm.project_id = p.id AND p.company_id = $1 AND pm.project_id = $2 AND pm.employee_id = $3`,
+      [actor.companyId, id, empId]
+    );
+    return { ok: true };
   });
 }

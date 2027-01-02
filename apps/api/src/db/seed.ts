@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
+import { ensureDefaultIdentityUsers } from '@agenment/identity-auth';
 import {
   STARTER_DEPARTMENTS,
   STARTER_POSITIONS,
@@ -104,7 +105,7 @@ export const WEEKLY_REPORT_GRAPH: WorkflowGraph = {
 export async function seedDatabase(): Promise<{ primaryCompanyId: string; secondaryCompanyId: string }> {
   await runMigrations();
 
-  return withTx(async (client) => {
+  const ids = await withTx(async (client) => {
     const existing = await client.query(`SELECT id, slug FROM companies WHERE slug IN ('demo-hq', 'branch-ops')`);
     if (existing.rowCount === 2) {
       const primary = existing.rows.find((r) => r.slug === 'demo-hq')!;
@@ -628,9 +629,42 @@ export async function seedDatabase(): Promise<{ primaryCompanyId: string; second
       [company2Id, c2BossId, c2OpsEmpId]
     );
 
+    // Seed explicit project_members & default multi-level approval chains for Company 1 & Company 2
+    await client.query(
+      `INSERT INTO project_members (project_id, employee_id, project_role)
+       SELECT p.id, p.lead_employee_id, 'lead' FROM projects p
+       WHERE p.company_id IN ($1, $2) AND p.lead_employee_id IS NOT NULL
+       ON CONFLICT (project_id, employee_id) DO NOTHING`,
+      [companyId, company2Id]
+    );
+    await client.query(
+      `INSERT INTO project_members (project_id, employee_id, project_role)
+       SELECT DISTINCT w.project_id, w.assignee_id, 'member' FROM work_orders w
+       WHERE w.company_id IN ($1, $2) AND w.project_id IS NOT NULL AND w.assignee_id IS NOT NULL
+       ON CONFLICT (project_id, employee_id) DO NOTHING`,
+      [companyId, company2Id]
+    );
+    await client.query(
+      `INSERT INTO approval_chains (company_id, name, action_type, min_amount_usd, steps_json, priority)
+       SELECT c.id, ch.name, ch.action_type, ch.min_amount_usd, ch.steps_json::jsonb, ch.priority
+       FROM companies c
+       CROSS JOIN (
+         VALUES
+           ('代码合并双级审批链', 'code_merge', 0::numeric, '[{"stepOrder":1,"label":"安全与代码审计复核","approverType":"security_auditor"},{"stepOrder":2,"label":"总经理终审放行","approverType":"boss"}]', 10),
+           ('大额采购与扩容多级审批链', 'spend_money', 0::numeric, '[{"stepOrder":1,"label":"部门主管预算初审","approverType":"dept_manager"},{"stepOrder":2,"label":"总经理财务终审","approverType":"boss"}]', 10),
+           ('对外发信审批链', 'external_message', 0::numeric, '[{"stepOrder":1,"label":"总经理对外发送批准","approverType":"boss"}]', 10)
+       ) AS ch(name, action_type, min_amount_usd, steps_json, priority)
+       WHERE c.id IN ($1, $2)
+         AND NOT EXISTS (SELECT 1 FROM approval_chains ex WHERE ex.company_id = c.id AND ex.action_type = ch.action_type)`,
+      [companyId, company2Id]
+    );
+
     console.log(`[seed] seeded demo-hq (${companyId}) with ${STARTER_POSITIONS.length} starter positions and branch-ops (${company2Id})`);
     return { primaryCompanyId: companyId, secondaryCompanyId: company2Id };
   });
+
+  await ensureDefaultIdentityUsers(pool);
+  return ids;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

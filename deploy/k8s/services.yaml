@@ -1,0 +1,325 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/agenment/agenment-api:latest
+          ports:
+            - containerPort: 3103
+          env:
+            - name: PORT
+              value: "3103"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3103
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3103
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: agenment
+spec:
+  selector:
+    app: api
+  ports:
+    - port: 3103
+      targetPort: 3103
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity-auth
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: identity-auth
+  template:
+    metadata:
+      labels:
+        app: identity-auth
+    spec:
+      containers:
+        - name: identity-auth
+          image: ghcr.io/agenment/agenment-identity-auth:latest
+          ports:
+            - containerPort: 3101
+          env:
+            - name: PORT
+              value: "3101"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3101
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3101
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: identity-auth
+  namespace: agenment
+spec:
+  selector:
+    app: identity-auth
+  ports:
+    - port: 3101
+      targetPort: 3101
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-realtime
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ledger-realtime
+  template:
+    metadata:
+      labels:
+        app: ledger-realtime
+    spec:
+      containers:
+        - name: ledger-realtime
+          image: ghcr.io/agenment/agenment-ledger-realtime:latest
+          ports:
+            - containerPort: 3102
+          env:
+            - name: PORT
+              value: "3102"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3102
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3102
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-realtime
+  namespace: agenment
+spec:
+  selector:
+    app: ledger-realtime
+  ports:
+    - port: 3102
+      targetPort: 3102
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      containers:
+        - name: gateway
+          image: ghcr.io/agenment/agenment-gateway:latest
+          ports:
+            - containerPort: 3100
+          env:
+            - name: PORT
+              value: "3100"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3100
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3100
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: agenment
+spec:
+  selector:
+    app: gateway
+  ports:
+    - port: 3100
+      targetPort: 3100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/agenment/agenment-web:latest
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: agenment
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway-hpa
+  namespace: agenment
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ledger-realtime-hpa
+  namespace: agenment
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ledger-realtime
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

@@ -1,0 +1,34 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agenment
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agenment-config
+  namespace: agenment
+data:
+  NODE_ENV: "production"
+  TELEMETRY_ENABLED: "false"
+  AGENMENT_AUTH_MODE: "production"
+  DISABLE_EMBEDDED_GATEWAY_ROUTES: "true"
+  IDENTITY_AUTH_URL: "http://identity-auth:3101"
+  LEDGER_REALTIME_URL: "http://ledger-realtime:3102"
+  CORE_API_URL: "http://api:3103"
+  REDIS_URL: "redis://redis:6379"
+  NATS_URL: "nats://nats:4222"
+  CORS_ORIGINS: "https://agenment.internal"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agenment-secrets
+  namespace: agenment
+type: Opaque
+stringData:
+  DATABASE_URL: "postgresql://agenment:REPLACE_IN_PROD@postgres:5432/agenment"
+  MASTER_SECRET_KEY: "REPLACE_WITH_32_BYTE_RANDOM_SECRET"
+  INTERNAL_SERVICE_SECRET: "REPLACE_WITH_INTERNAL_HMAC_SECRET"
+  AGENMENT_API_TOKEN: "REPLACE_WITH_SERVICE_TOKEN"
+  AGENMENT_SSO_CALLBACK_SECRET: "REPLACE_WITH_SSO_CALLBACK_SECRET"

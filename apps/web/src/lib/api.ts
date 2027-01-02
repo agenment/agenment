@@ -21,6 +21,37 @@ export interface ApiContext {
   actorId?: string;
 }
 
+const SESSION_STORAGE_KEY = 'agenment_session_token';
+const API_BASE_STORAGE_KEY = 'agenment_api_base_url';
+
+export function getStoredSessionToken(): string {
+  if (typeof window === 'undefined') return '';
+  return window.localStorage.getItem(SESSION_STORAGE_KEY) || '';
+}
+
+export function setStoredSessionToken(token: string | null): void {
+  if (typeof window === 'undefined') return;
+  if (token) window.localStorage.setItem(SESSION_STORAGE_KEY, token);
+  else window.localStorage.removeItem(SESSION_STORAGE_KEY);
+}
+
+export function getApiBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  return (window.localStorage.getItem(API_BASE_STORAGE_KEY) || '').replace(/\/$/, '');
+}
+
+export function buildWsUrl(pathWithQuery: string): string {
+  const base = getApiBaseUrl();
+  const token = getStoredSessionToken();
+  const sep = pathWithQuery.includes('?') ? '&' : '?';
+  const withToken = token ? `${pathWithQuery}${sep}token=${encodeURIComponent(token)}` : pathWithQuery;
+  if (base) {
+    return `${base.replace(/^http/i, 'ws')}${withToken}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${withToken}`;
+}
+
 export async function apiFetch<T>(
   path: string,
   ctx: ApiContext,
@@ -29,11 +60,15 @@ export async function apiFetch<T>(
   const headers: Record<string, string> = {};
   if (ctx.companyId) headers['x-company-id'] = ctx.companyId;
   if (ctx.actorId) headers['x-actor-id'] = ctx.actorId;
+  const sessionToken = getStoredSessionToken();
+  if (sessionToken) headers.authorization = `Bearer ${sessionToken}`;
   if (options?.body !== undefined) headers['content-type'] = 'application/json';
 
-  const res = await fetch(path, {
+  const url = `${getApiBaseUrl()}${path}`;
+  const res = await fetch(url, {
     method: options?.method ?? 'GET',
     headers,
+    credentials: 'include',
     body: options?.body !== undefined ? JSON.stringify(options.body) : undefined
   });
 
@@ -94,7 +129,7 @@ export const DESK_STATE_META: Record<
 > = {
   working: { label: '施工中', color: 'text-emerald-700', bg: 'bg-emerald-50 border-emerald-200', dot: '#10b981' },
   in_review: { label: '检查中', color: 'text-violet-700', bg: 'bg-violet-50 border-violet-200', dot: '#7c3aed' },
-  waiting_approval: { label: '待总监批', color: 'text-amber-700', bg: 'bg-amber-50 border-amber-200', dot: '#f59e0b' },
+  waiting_approval: { label: '待审批', color: 'text-amber-700', bg: 'bg-amber-50 border-amber-200', dot: '#f59e0b' },
   stuck_escalated: { label: '卡住喊人', color: 'text-rose-700', bg: 'bg-rose-50 border-rose-200', dot: '#ef4444' },
   idle: { label: '工位待命', color: 'text-stone-600', bg: 'bg-stone-50 border-stone-200', dot: '#94a3b8' },
   unknown_stale: { label: '状态未知', color: 'text-zinc-500', bg: 'bg-zinc-100 border-zinc-300', dot: '#71717a' }
