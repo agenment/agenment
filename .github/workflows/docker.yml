@@ -148,6 +148,45 @@ jobs:
           cache-from: type=gha,scope=agenment-orchestration
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-orchestration' || '' }}
 
+      - name: Build multi-arch Knowledge-Memory image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=knowledge-memory
+            SERVICE_PORT=3109
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-knowledge-memory
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-knowledge-memory' || '' }}
+
+      - name: Build multi-arch Model-Gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=model-gateway
+            SERVICE_PORT=3110
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-model-gateway
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-model-gateway' || '' }}
+
+      - name: Build multi-arch Integration-Bridge image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=integration-bridge
+            SERVICE_PORT=3111
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=agenment-integration-bridge
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=agenment-integration-bridge' || '' }}
+
       - name: Build multi-arch Web image
         uses: docker/build-push-action@v6
         with:
@@ -272,6 +311,45 @@ jobs:
           tags: agenment-orchestration:ci
           cache-from: type=gha,scope=agenment-orchestration
 
+      - name: Load amd64 Knowledge-Memory image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=knowledge-memory
+            SERVICE_PORT=3109
+          platforms: linux/amd64
+          load: true
+          tags: agenment-knowledge-memory:ci
+          cache-from: type=gha,scope=agenment-knowledge-memory
+
+      - name: Load amd64 Model-Gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=model-gateway
+            SERVICE_PORT=3110
+          platforms: linux/amd64
+          load: true
+          tags: agenment-model-gateway:ci
+          cache-from: type=gha,scope=agenment-model-gateway
+
+      - name: Load amd64 Integration-Bridge image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.service
+          build-args: |
+            SERVICE_NAME=integration-bridge
+            SERVICE_PORT=3111
+          platforms: linux/amd64
+          load: true
+          tags: agenment-integration-bridge:ci
+          cache-from: type=gha,scope=agenment-integration-bridge
+
       - name: Load amd64 Web image
         uses: docker/build-push-action@v6
         with:
@@ -362,6 +440,21 @@ jobs:
             -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-orchestration:ci
 
+          docker run -d --name agenment-ci-memory --network agenment-ci-net --network-alias knowledge-memory \
+            -e PORT=3109 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-knowledge-memory:ci
+
+          docker run -d --name agenment-ci-modelgw --network agenment-ci-net --network-alias model-gateway \
+            -e PORT=3110 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-model-gateway:ci
+
+          docker run -d --name agenment-ci-bridge --network agenment-ci-net --network-alias integration-bridge \
+            -e PORT=3111 -e HOST=0.0.0.0 -e DATABASE_URL="${DB_URL}" \
+            -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
+            agenment-integration-bridge:ci
+
           docker run -d --name agenment-ci-gateway --network agenment-ci-net --network-alias gateway \
             -p 127.0.0.1:3100:3100 \
             -e PORT=3100 -e HOST=0.0.0.0 -e REDIS_URL=redis://redis:6379 \
@@ -373,6 +466,9 @@ jobs:
             -e ORG_DIRECTORY_URL=http://org-directory:3106 \
             -e COLLAB_CHANNEL_URL=http://collab-channel:3107 \
             -e ORCHESTRATION_URL=http://orchestration:3108 \
+            -e KNOWLEDGE_MEMORY_URL=http://knowledge-memory:3109 \
+            -e MODEL_GATEWAY_URL=http://model-gateway:3110 \
+            -e INTEGRATION_BRIDGE_URL=http://integration-bridge:3111 \
             -e INTERNAL_SERVICE_SECRET="${INT_SEC}" -e TELEMETRY_ENABLED=false \
             agenment-gateway:ci
 
@@ -389,6 +485,9 @@ jobs:
           curl -sf http://127.0.0.1:3100/readyz | grep -q '"org-directory-svc":true'
           curl -sf http://127.0.0.1:3100/readyz | grep -q '"collab-channel-svc":true'
           curl -sf http://127.0.0.1:3100/readyz | grep -q '"orchestration-svc":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"knowledge-memory-svc":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"model-gateway-svc":true'
+          curl -sf http://127.0.0.1:3100/readyz | grep -q '"integration-bridge-svc":true'
           curl -sf http://127.0.0.1:5179/ | grep -q '<div id="root">'
 
           TOKEN=$(curl -sf -X POST -H "content-type: application/json" \
@@ -427,13 +526,23 @@ jobs:
           curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
             http://127.0.0.1:5179/api/runtime/queue | grep -q '"queues"'
 
-          echo "Verified full 14-container microservices stack (PostgreSQL + Redis + NATS + RustFS S3 + 9 services + Web)"
+          # Verify Phase 4 microservices (knowledge-memory, model-gateway, integration-bridge, virtual desktops)
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/memory/graph | grep -q '"nodes"'
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/gateway-policy/dlp/rules | grep -q 'AWS_ACCESS_KEY'
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/companion/feed | grep -q '"deepLinkPrefix"'
+          curl -sf -H "authorization: Bearer ${TOKEN}" -H "x-company-id: ${COMPANY_ID}" \
+            http://127.0.0.1:5179/api/runtime/desktops | grep -q '"desktops"'
+
+          echo "Verified full 17-container long-term microservices stack (1 Gateway + 10 Domain Services + Core API + Web + Postgres/Redis/NATS/RustFS)"
           docker exec agenment-ci-api sh -c 'test ! -d /app/apps/api/backups && test -z "$(find /app -name "*.node" -print -quit)"'
 
       - name: Print container logs on failure
         if: failure()
         run: |
-          for c in agenment-ci-api agenment-ci-identity agenment-ci-realtime agenment-ci-artifact agenment-ci-runtime agenment-ci-org agenment-ci-collab agenment-ci-orch agenment-ci-gateway agenment-ci-web; do
+          for c in agenment-ci-api agenment-ci-identity agenment-ci-realtime agenment-ci-artifact agenment-ci-runtime agenment-ci-org agenment-ci-collab agenment-ci-orch agenment-ci-memory agenment-ci-modelgw agenment-ci-bridge agenment-ci-gateway agenment-ci-web; do
             echo "=== $c ==="
             docker logs "$c" || true
           done
@@ -441,7 +550,7 @@ jobs:
       - name: Clean up smoke test containers
         if: always()
         run: |
-          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-orch agenment-ci-collab agenment-ci-org agenment-ci-runtime agenment-ci-artifact agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-s3 agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
+          docker rm -f agenment-ci-web agenment-ci-gateway agenment-ci-bridge agenment-ci-modelgw agenment-ci-memory agenment-ci-orch agenment-ci-collab agenment-ci-org agenment-ci-runtime agenment-ci-artifact agenment-ci-realtime agenment-ci-identity agenment-ci-api agenment-ci-s3 agenment-ci-nats agenment-ci-redis agenment-ci-postgres >/dev/null 2>&1 || true
           docker network rm agenment-ci-net >/dev/null 2>&1 || true
 
   publish:
@@ -517,6 +626,27 @@ jobs:
               SERVICE_PORT=3108
             title: Agenment Autonomous Orchestration Service
             description: Signal ingestion, capability matching, distributed optimistic claim lock, P2P collab, and goal watchdog service for Agenment
+          - image: agenment-knowledge-memory
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=knowledge-memory
+              SERVICE_PORT=3109
+            title: Agenment Knowledge Graph Memory & Skill Asset Service
+            description: Four-layer isolated graph memory, hybrid retrieval, Demo-to-Skill center, and MCP asset registry for Agenment
+          - image: agenment-model-gateway
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=model-gateway
+              SERVICE_PORT=3110
+            title: Agenment Model Gateway Policy & DLP Service
+            description: Five-level enterprise/BYOK budget downgrade circuit breaker, secondary reviewer model screening, and outbound DLP for Agenment
+          - image: agenment-integration-bridge
+            dockerfile: docker/Dockerfile.service
+            build_args: |
+              SERVICE_NAME=integration-bridge
+              SERVICE_PORT=3111
+            title: Agenment Integration Bridge & Multi-Device Companion Service
+            description: Feishu/WeCom delegation-aware approval cards, full-duplex voice E-Stop, screen overlay guidance, and mobile/desktop companion feed for Agenment
           - image: agenment-web
             dockerfile: docker/Dockerfile.web
             build_args: ""

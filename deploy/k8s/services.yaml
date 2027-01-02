@@ -481,6 +481,186 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  name: knowledge-memory
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: knowledge-memory
+  template:
+    metadata:
+      labels:
+        app: knowledge-memory
+    spec:
+      containers:
+        - name: knowledge-memory
+          image: ghcr.io/agenment/agenment-knowledge-memory:latest
+          ports:
+            - containerPort: 3109
+          env:
+            - name: PORT
+              value: "3109"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3109
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3109
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: knowledge-memory
+  namespace: agenment
+spec:
+  selector:
+    app: knowledge-memory
+  ports:
+    - port: 3109
+      targetPort: 3109
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-gateway
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: model-gateway
+  template:
+    metadata:
+      labels:
+        app: model-gateway
+    spec:
+      containers:
+        - name: model-gateway
+          image: ghcr.io/agenment/agenment-model-gateway:latest
+          ports:
+            - containerPort: 3110
+          env:
+            - name: PORT
+              value: "3110"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3110
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3110
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-gateway
+  namespace: agenment
+spec:
+  selector:
+    app: model-gateway
+  ports:
+    - port: 3110
+      targetPort: 3110
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: integration-bridge
+  namespace: agenment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: integration-bridge
+  template:
+    metadata:
+      labels:
+        app: integration-bridge
+    spec:
+      containers:
+        - name: integration-bridge
+          image: ghcr.io/agenment/agenment-integration-bridge:latest
+          ports:
+            - containerPort: 3111
+          env:
+            - name: PORT
+              value: "3111"
+          envFrom:
+            - configMapRef:
+                name: agenment-config
+            - secretRef:
+                name: agenment-secrets
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3111
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 3111
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: integration-bridge
+  namespace: agenment
+spec:
+  selector:
+    app: integration-bridge
+  ports:
+    - port: 3111
+      targetPort: 3111
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
   name: gateway
   namespace: agenment
 spec:

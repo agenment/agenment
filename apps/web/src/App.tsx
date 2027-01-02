@@ -9,6 +9,7 @@ import {
   Inbox,
   Kanban,
   KeyRound,
+  Layers,
   Menu,
   Plus,
   Shield,
@@ -32,6 +33,7 @@ import { OrgAndScheduleView } from './components/OrgAndScheduleView';
 import { KnowledgeDeliverablesView } from './components/KnowledgeDeliverablesView';
 import { ControlPlaneView } from './components/ControlPlaneView';
 import { AutonomyCollabView } from './components/AutonomyCollabView';
+import { EcosystemHubView } from './components/EcosystemHubView';
 import { HelpModal } from './components/HelpModal';
 import { LIGHTING_PRESETS, type LightingMode } from './components/building3d/constants';
 
@@ -58,9 +60,9 @@ export interface AppEmployee {
   floor_no?: number;
 }
 
-type TabId = 'inbox' | 'building' | 'autonomy' | 'projects' | 'kanban' | 'workflows' | 'org' | 'knowledge' | 'control';
+type TabId = 'inbox' | 'building' | 'autonomy' | 'ecosystem' | 'projects' | 'kanban' | 'workflows' | 'org' | 'knowledge' | 'control';
 
-const VALID_TABS: TabId[] = ['inbox', 'building', 'autonomy', 'projects', 'kanban', 'workflows', 'org', 'knowledge', 'control'];
+const VALID_TABS: TabId[] = ['inbox', 'building', 'autonomy', 'ecosystem', 'projects', 'kanban', 'workflows', 'org', 'knowledge', 'control'];
 
 function readUrlState(): { tab: TabId; company: string; project: string | null } {
   if (typeof window === 'undefined') return { tab: 'inbox', company: '', project: null };
@@ -376,6 +378,7 @@ export default function App() {
     { id: 'workflows', label: '固定工作流', icon: <Workflow className="w-3.5 h-3.5" /> },
     { id: 'org', label: '编制排班', icon: <Users className="w-3.5 h-3.5" /> },
     { id: 'autonomy', label: '频道与自治', icon: <Bot className="w-3.5 h-3.5" />, primaryOnCompact: true },
+    { id: 'ecosystem', label: '生态与多端', icon: <Layers className="w-3.5 h-3.5" /> },
     { id: 'knowledge', label: '手册与考核', icon: <BookOpen className="w-3.5 h-3.5" /> },
     { id: 'control', label: '批准与底座', icon: <Shield className="w-3.5 h-3.5" />, primaryOnCompact: true }
   ];
@@ -802,6 +805,14 @@ export default function App() {
           )}
           {tab === 'autonomy' && (
             <AutonomyCollabView
+              key={companyId}
+              ctx={ctx}
+              employees={employees}
+              onToast={showToast}
+            />
+          )}
+          {tab === 'ecosystem' && (
+            <EcosystemHubView
               key={companyId}
               ctx={ctx}
               employees={employees}

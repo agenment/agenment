@@ -21,6 +21,9 @@ COPY services/runtime-exec/package.json ./services/runtime-exec/
 COPY services/org-directory/package.json ./services/org-directory/
 COPY services/collab-channel/package.json ./services/collab-channel/
 COPY services/orchestration/package.json ./services/orchestration/
+COPY services/knowledge-memory/package.json ./services/knowledge-memory/
+COPY services/model-gateway/package.json ./services/model-gateway/
+COPY services/integration-bridge/package.json ./services/integration-bridge/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -45,6 +48,9 @@ COPY services/runtime-exec/package.json ./services/runtime-exec/
 COPY services/org-directory/package.json ./services/org-directory/
 COPY services/collab-channel/package.json ./services/collab-channel/
 COPY services/orchestration/package.json ./services/orchestration/
+COPY services/knowledge-memory/package.json ./services/knowledge-memory/
+COPY services/model-gateway/package.json ./services/model-gateway/
+COPY services/integration-bridge/package.json ./services/integration-bridge/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
