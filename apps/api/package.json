@@ -12,9 +12,12 @@
     "bench:adapters": "tsx src/scripts/bench-adapters.ts"
   },
   "dependencies": {
+    "@agenment/artifact-vault": "workspace:*",
     "@agenment/identity-auth": "workspace:*",
     "@agenment/ledger-realtime": "workspace:*",
+    "@agenment/org-directory": "workspace:*",
     "@agenment/runtime-adapters": "workspace:*",
+    "@agenment/runtime-exec": "workspace:*",
     "@agenment/service-kit": "workspace:*",
     "@agenment/shared": "workspace:*",
     "@agenment/workstation-providers": "workspace:*",

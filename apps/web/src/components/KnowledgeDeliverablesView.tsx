@@ -7,6 +7,7 @@ import {
   type ApiContext
 } from '../lib/api';
 import { useEscapeKey } from '../lib/useEscapeKey';
+import { ArtifactVaultPanel } from './ArtifactVaultPanel';
 
 interface HandbookRow {
   id: string;
@@ -164,6 +165,9 @@ export const KnowledgeDeliverablesView: React.FC<{
 
   return (
     <div className="space-y-5">
+      {/* Object Storage Artifact Vault, Online Preview & Region Annotation Rework */}
+      <ArtifactVaultPanel ctx={ctx} onToast={onToast} />
+
       {/* Two-Layer Memory */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-7 bg-white rounded-2xl border border-[#e6e3dc] p-5 space-y-3">

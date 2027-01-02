@@ -39,6 +39,22 @@ services:
       timeout: 3s
       retries: 10
 
+  minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    container_name: agenment-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-agenment_minio}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-agenment_minio_secret}
+    volumes:
+      - agenment_minio:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
   api:
     image: ${AGENMENT_API_IMAGE:-ghcr.io/agenment/agenment-api:${AGENMENT_IMAGE_TAG:-latest}}
     build:
@@ -139,6 +155,92 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
       TELEMETRY_ENABLED: "false"
 
+  artifact-vault:
+    image: ${AGENMENT_ARTIFACT_IMAGE:-ghcr.io/agenment/agenment-artifact-vault:${AGENMENT_IMAGE_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: artifact-vault
+        SERVICE_PORT: 3104
+    container_name: agenment-artifact-vault
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      PORT: 3104
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agenment}:${POSTGRES_PASSWORD:-agenment_dev_pass}@postgres:5432/${POSTGRES_DB:-agenment}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-agenment_minio}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-agenment_minio_secret}
+      S3_BUCKET: ${S3_BUCKET:-agenment-artifacts}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
+      AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
+      AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
+      TELEMETRY_ENABLED: "false"
+
+  runtime-exec:
+    image: ${AGENMENT_RUNTIME_EXEC_IMAGE:-ghcr.io/agenment/agenment-runtime-exec:${AGENMENT_IMAGE_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: runtime-exec
+        SERVICE_PORT: 3105
+    container_name: agenment-runtime-exec
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      PORT: 3105
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agenment}:${POSTGRES_PASSWORD:-agenment_dev_pass}@postgres:5432/${POSTGRES_DB:-agenment}
+      AGENMENT_WORKTREE_ROOT: /var/lib/agenment/workspaces
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
+      AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
+      AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
+      TELEMETRY_ENABLED: "false"
+    volumes:
+      - agenment_workspaces:/var/lib/agenment/workspaces
+
+  org-directory:
+    image: ${AGENMENT_ORG_DIRECTORY_IMAGE:-ghcr.io/agenment/agenment-org-directory:${AGENMENT_IMAGE_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: org-directory
+        SERVICE_PORT: 3106
+    container_name: agenment-org-directory
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      PORT: 3106
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agenment}:${POSTGRES_PASSWORD:-agenment_dev_pass}@postgres:5432/${POSTGRES_DB:-agenment}
+      CORE_API_URL: http://api:3103
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
+      AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
+      AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:5179,http://localhost:5179}
+      TELEMETRY_ENABLED: "false"
+
   gateway:
     image: ${AGENMENT_GATEWAY_IMAGE:-ghcr.io/agenment/agenment-gateway:${AGENMENT_IMAGE_TAG:-latest}}
     build:
@@ -156,6 +258,12 @@ services:
         condition: service_healthy
       ledger-realtime:
         condition: service_healthy
+      artifact-vault:
+        condition: service_healthy
+      runtime-exec:
+        condition: service_healthy
+      org-directory:
+        condition: service_healthy
       api:
         condition: service_healthy
     environment:
@@ -165,6 +273,9 @@ services:
       IDENTITY_AUTH_URL: http://identity-auth:3101
       LEDGER_REALTIME_URL: http://ledger-realtime:3102
       CORE_API_URL: http://api:3103
+      ARTIFACT_VAULT_URL: http://artifact-vault:3104
+      RUNTIME_EXEC_URL: http://runtime-exec:3105
+      ORG_DIRECTORY_URL: http://org-directory:3106
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-agenment-internal-gateway-dev-secret}
       AGENMENT_AUTH_MODE: ${AGENMENT_AUTH_MODE:-demo}
       AGENMENT_API_TOKEN: ${AGENMENT_API_TOKEN:-}
@@ -189,3 +300,5 @@ services:
 volumes:
   agenment_pgdata:
   agenment_backups:
+  agenment_minio:
+  agenment_workspaces:

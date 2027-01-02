@@ -27,6 +27,7 @@ import {
   type ApiContext
 } from '../lib/api';
 import { useEscapeKey } from '../lib/useEscapeKey';
+import { RuntimeExecutionPanel } from './RuntimeExecutionPanel';
 
 interface ControlPlaneProps {
   ctx: ApiContext;
@@ -934,6 +935,8 @@ export const ControlPlaneView: React.FC<ControlPlaneProps> = ({
               </button>
             </form>
           </div>
+
+          <RuntimeExecutionPanel ctx={ctx} secrets={secrets} employees={employees} onToast={onToast} />
         </div>
       )}
 

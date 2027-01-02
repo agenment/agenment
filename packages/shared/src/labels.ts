@@ -95,6 +95,7 @@ export const WORKFLOW_NODE_STATUS_LABELS: Record<string, string> = {
   pending: '待执行',
   running: '运行中',
   waiting_approval: '待总监批',
+  waiting_async_output: '等待异步产物',
   completed: '已完成',
   passed: '已通过',
   rejected: '已打回',
@@ -109,6 +110,7 @@ export function formatWorkflowNodeStatus(status: string): string {
 export const WORKFLOW_RUN_STATUS_LABELS: Record<string, string> = {
   running: '运行中',
   waiting_approval: '待总监批',
+  waiting_async_output: '等待异步产物',
   completed: '已完成',
   failed: '执行失败',
   cancelled: '已取消'

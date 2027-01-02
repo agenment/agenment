@@ -16,6 +16,9 @@ COPY packages/runtime-adapters/package.json ./packages/runtime-adapters/
 COPY packages/workstation-providers/package.json ./packages/workstation-providers/
 COPY services/identity-auth/package.json ./services/identity-auth/
 COPY services/ledger-realtime/package.json ./services/ledger-realtime/
+COPY services/artifact-vault/package.json ./services/artifact-vault/
+COPY services/runtime-exec/package.json ./services/runtime-exec/
+COPY services/org-directory/package.json ./services/org-directory/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -35,6 +38,9 @@ COPY packages/runtime-adapters/package.json ./packages/runtime-adapters/
 COPY packages/workstation-providers/package.json ./packages/workstation-providers/
 COPY services/identity-auth/package.json ./services/identity-auth/
 COPY services/ledger-realtime/package.json ./services/ledger-realtime/
+COPY services/artifact-vault/package.json ./services/artifact-vault/
+COPY services/runtime-exec/package.json ./services/runtime-exec/
+COPY services/org-directory/package.json ./services/org-directory/
 COPY services/gateway/package.json ./services/gateway/
 COPY apps/api/package.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
@@ -49,6 +55,7 @@ RUN pnpm --filter @agenment/shared run build \
 FROM node:22-alpine AS runtime
 ARG SERVICE_NAME=gateway
 ARG SERVICE_PORT=3100
+RUN apk add --no-cache git
 WORKDIR /app
 ENV NODE_ENV=production
 ENV TELEMETRY_ENABLED=false
